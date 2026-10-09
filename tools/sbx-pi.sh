@@ -202,6 +202,13 @@ if [ "${#CAM_SYNCED[@]}" -gt 0 ]; then
   else
     echo "[warn] could not write ~/.pi/agent/cam.env in $NAME"
   fi
+# remote-pi was removed from the global setup (backlog #15) — strip it from any
+# sandbox that still carries it. Idempotent no-op on clean sandboxes; non-pi
+# sandboxes simply fail the check and are skipped.
+if grep -qF "remote-pi" <<<"$PI_LIST" || "$SBX" exec "$NAME" -- bash -c 'test -d "$HOME/.pi/remote"' 2>/dev/null; then
+  "$SBX" exec "$NAME" -- bash -c \
+    "pi remove npm:remote-pi >/dev/null 2>&1; rm -rf \"\$HOME/.pi/remote\" '$FOLDER/.pi/remote-pi'" \
+    && echo "[ok] remote-pi stripped from $NAME"
 fi
 
 # NOTE: no "pi" after the "--" — the kit's entrypoint IS pi, and everything
