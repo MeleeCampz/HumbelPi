@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.4.0 — 2026-11-29
+
+### Web search rebuilt, and `web_fetch` to read what it finds
+
+- **New `web_fetch` tool.** A URL in, readable text out: HTML converted to prose (scripts/styles/nav gone,
+  `<pre>` kept, entities decoded once), redirects followed by hand with a 5-hop limit and the final URL
+  reported, content types gated (`text/html` extracted, `text/*` passed through, JSON pretty-printed,
+  `application/pdf` refused by name), body read through a **streaming 5 MB cap**, text capped at 8 000 chars
+  (`max_chars` up to 50 000) with an explicit truncation marker, pages cached 30 minutes. Before this, the
+  agent was told to `curl -sL <url> | head -c 20000` and read raw HTML.
+- **DuckDuckGo no longer lies.** A rate-limited client gets **HTTP 202 with an anti-bot page** — a 2xx — and
+  the old code parsed zero results and reported *"No results for X"*. It now says
+  `DuckDuckGo served its anti-bot challenge page (rate-limited)`, and an unfamiliar layout is named as such
+  instead of being reported as an empty result. Verified live: this machine is currently rate-limited, and
+  the new code says so while the old code would have returned nothing at all.
+- **The DDG parser stopped being order-fragile.** It required `class="result__a"` *before* `href=` and an
+  exact class value; a class list or a reordered attribute list parsed as zero results. Hrefs are now unwrapped
+  against a base URL too (the relative `/l/?uddg=…` form used to come out unusable), and entity decoding is
+  single-pass — `&amp;lt;` used to decode twice, to `<`.
+- **New SearXNG backend** (`SEARXNG_URL`, JSON API) — no key, and it aggregates google/bing/qwant/wikipedia in
+  one call, labelling each hit with its engine and collapsing duplicate URLs into one result. **Classic Google
+  results with no API key come from its `google cse` engine**, which is enabled by default; an `engines=`
+  parameter restricts a search (`engines: "google cse"`), and when SearXNG ignores a name it does not know,
+  the output says the filter was not applied instead of pretending.
+- **Backend registry + `HUMBEL_PI_SEARCH_BACKENDS`** replaces the hardcoded chain, unknown names are reported,
+  and the failure message names every backend that was tried (`all search backends failed — searxng: no
+  results; duckduckgo: …`).
+- **Retry, deadlines, cache:** one retry on 429/5xx honouring `Retry-After` (capped 5 s), 8 s per backend
+  (`HUMBEL_PI_SEARCH_TIMEOUT_MS`) so a dead chain fails in ~24 s instead of 60, 10-minute result cache,
+  30-minute page cache. A wrong key is now visible in the output rather than hidden behind a silent fallback.
+- **`~/.pi/agent/search.env`** — the same file convention as `cam.env`/`notify.env`, and the only channel that
+  reaches a sandboxed pi (its environment is frozen at `sbx create`). `tools/sbx-pi.sh` syncs it and rewrites
+  a loopback `SEARXNG_URL` to `host.docker.internal`.
+- **Shared `extensions/lib/http.ts` + `extensions/lib/html.ts`** (deadline, retry, capped stream read, TTL
+  cache, entity decoding, HTML→text) — no new dependencies.
+- Docs: [docs/web-search.md](docs/web-search.md) (SearXNG container setup, the Google route, troubleshooting).
+- Tests: `tools/test-web-search.ts` (36 checks) and `tools/test-web-fetch.ts` (40 checks), both offline via a
+  fetch router, both in the strict typecheck project.
+
 ## 0.3.1 — 2026-11-29
 
 ### Bug scan: web search deadlines, a push-guard hole, and case-folding

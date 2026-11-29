@@ -21,7 +21,9 @@ What you get:
 - 🖱️ **Shift select** — standard shift+arrow text selection with clipboard copy in the
   input editor, where pi's shift keys are dead by default ([shift select](#shift-select))
 - ✍️ **Spellcheck** — live typo highlighting while you type ([spellcheck](#spellcheck))
-- 🔎 **Web search**, 💬 **ask_user** dialogs, 📈 **perf stats** in the footer
+- 🔎 **Web search + fetch** — `web_search` across SearXNG/Brave/Tavily/DuckDuckGo and `web_fetch` for
+  reading a page as text ([web search](#web-search))
+- 💬 **ask_user** dialogs, 📈 **perf stats** in the footer
 - 🎥 **Webcam** — a `cam` tool and a `camshot` command, so the agent can *look* when a claim about your body
   or the room has to be a fact, plus `/cam` as your own switch ([webcam](#webcam-cam-the-cam-tool-camshot))
 - 🧠 **Compaction thinking** — `high` thinking stays on the work, while the summary
@@ -427,13 +429,39 @@ no post-enter confirmation: the text is sent exactly as typed.
 
 ## Web search
 
-- Registers a `web_search` tool in every project.
-- Backends are tried in order: `BRAVE_API_KEY` (Brave Search API) →
-  `TAVILY_API_KEY` (Tavily) → DuckDuckGo HTML (no key required).
-- **Every request has a 20 s deadline** (`HUMBEL_PI_SEARCH_TIMEOUT_MS` to change it) and pi cancelling the
-  tool call aborts the request in flight — a provider that stalls falls through to the next backend instead of
-  hanging the tool. A fully stalled chain says `search timed out after 20s (all backends)`.
-- For full page content after a search, the agent just curls the URL.
+Two tools, registered in every project:
+
+- **`web_search`** — titles, URLs and snippets. Backends are tried in order until one answers:
+  `SEARXNG_URL` (your own SearXNG, JSON API, no key) → `BRAVE_API_KEY` → `TAVILY_API_KEY` →
+  DuckDuckGo HTML (no key). `HUMBEL_PI_SEARCH_BACKENDS=brave,searxng,duckduckgo` reorders them.
+- **`web_fetch`** — a URL in, readable text out: HTML converted to prose, redirects followed (max 5),
+  non-text content types refused by name, body capped at 5 MB, 8 000 chars by default (`max_chars` up to
+  50 000), JSON pretty-printed, pages cached for 30 minutes.
+
+Honest failures are the point of the design:
+
+- A backend that is rate-limited says so. DuckDuckGo answers a blocked client with **HTTP 202 and an
+  anti-bot page** — a 2xx — and the old code reported that as *"No results for X"*. It now says
+  `DuckDuckGo served its anti-bot challenge page (rate-limited)`.
+- A key that is wrong is named in the output (`brave: Brave API 401 Unauthorized`) instead of silently
+  falling through forever.
+- Every backend has an 8 s deadline (`HUMBEL_PI_SEARCH_TIMEOUT_MS`, milliseconds) and one retry on 429/5xx
+  that honours `Retry-After` (capped at 5 s); pi cancelling the call aborts the request in flight. A fully
+  stalled chain says `search timed out (all backends, 8s each)`.
+- Results are cached for 10 minutes, pages for 30.
+
+Configuration lives in the environment, or in `~/.pi/agent/search.env` (`SEARXNG_URL=…`, `BRAVE_API_KEY=…`,
+`TAVILY_API_KEY=…`, `HUMBEL_PI_SEARCH_BACKENDS=…`, `HUMBEL_PI_SEARCH_LANG=de`, `HUMBEL_PI_FETCH_TIMEOUT_MS=…`)
+— the file is the only channel that reaches a **sandboxed** pi, whose environment is frozen at `sbx create`
+time, and `tools/sbx-pi.sh` syncs it (rewriting a loopback `SEARXNG_URL` to `host.docker.internal`).
+
+**Classic Google results, no key:** SearXNG's `google cse` engine is on by default and serves Google
+Programmable Search results. `engines=google cse` restricts a search to it; note that SearXNG silently
+ignores an engine name it does not know (the shortcut `goc` is not a name), so the tool reports when a filter
+was not applied. Its plain `google` engine ships disabled and gets HTTP 403 when forced — leave it off.
+
+Full setup and troubleshooting: [docs/web-search.md](docs/web-search.md). Tests are offline
+(`npx tsx tools/test-web-search.ts`, `npx tsx tools/test-web-fetch.ts`).
 
 ## Performance stats
 

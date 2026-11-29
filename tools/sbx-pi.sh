@@ -204,6 +204,45 @@ if [ "${#CAM_SYNCED[@]}" -gt 0 ]; then
   fi
 fi
 
+# --- search backends for the container --------------------------------------
+# web_search reads SEARXNG_URL / BRAVE_API_KEY / TAVILY_API_KEY from the environment, and reads
+# ~/.pi/agent/search.env as a fallback — which is the only channel that works here, because a container's
+# environment is frozen at `sbx create` (the same reason notify.env and cam.env exist above). A SearXNG
+# container on the host is bound to loopback, so a loopback URL is rewritten to the bridge address the
+# container can actually reach. Keys only are echoed; values never are.
+SEARCH_KEYS=()
+SEARCH_SYNCED=()
+search_env_value() { # key → value from the host's environment, else the host's search.env
+  local key="$1" val="${!1:-}"
+  if [ -z "$val" ] && [ -f "$HOME/.pi/agent/search.env" ]; then
+    val=$(sed -n "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*//p" "$HOME/.pi/agent/search.env" | tail -1)
+  fi
+  printf '%s' "$val"
+}
+for key in SEARXNG_URL BRAVE_API_KEY TAVILY_API_KEY; do
+  val=$(search_env_value "$key")
+  [ -z "$val" ] && continue
+  if [[ ! "$val" =~ $SAFE_VALUE ]]; then
+    echo "[warn] $key contains characters this script will not interpolate — set it in ~/.pi/agent/search.env inside $NAME instead"
+    continue
+  fi
+  # 127.0.0.1 means "an instance on the host"; inside the container that address is the container itself.
+  val="${val/http:\/\/127.0.0.1:/http://host.docker.internal:}"
+  val="${val/http:\/\/localhost:/http://host.docker.internal:}"
+  SEARCH_KEYS+=("$key")
+  SEARCH_SYNCED+=("$key=$val")
+done
+if [ "${#SEARCH_SYNCED[@]}" -gt 0 ]; then
+  WRITE='mkdir -p "$HOME/.pi/agent" && : > "$HOME/.pi/agent/search.env"'
+  for kv in "${SEARCH_SYNCED[@]}"; do WRITE+=" && printf '%s\n' '$kv' >> \"\$HOME/.pi/agent/search.env\""; done
+  WRITE+=' && chmod 600 "$HOME/.pi/agent/search.env"'
+  if "$SBX" exec "$NAME" -- bash -c "$WRITE" >/dev/null 2>&1; then
+    echo "[ok] search config synced to $NAME: ${SEARCH_KEYS[*]}"
+  else
+    echo "[warn] could not write ~/.pi/agent/search.env in $NAME"
+  fi
+fi
+
 # remote-pi was removed from the global setup (backlog #15) — strip it from any
 # sandbox that still carries it. Idempotent no-op on clean sandboxes; non-pi
 # sandboxes simply fail the check and are skipped.
