@@ -22,6 +22,8 @@ What you get:
   input editor, where pi's shift keys are dead by default ([shift select](#shift-select))
 - ✍️ **Spellcheck** — live typo highlighting while you type ([spellcheck](#spellcheck))
 - 🔎 **Web search**, 💬 **ask_user** dialogs, 📈 **perf stats** in the footer
+- 🎥 **Webcam** — a `cam` tool and a `camshot` command, so the agent can *look* when a claim about your body
+  or the room has to be a fact, plus `/cam` as your own switch ([webcam](#webcam-cam-the-cam-tool-camshot))
 - 🧠 **Compaction thinking** — `high` thinking stays on the work, while the summary
   auto-compaction asks for runs at `off`, so it fits its own token budget instead of failing
   ([compaction at high thinking](#compaction-at-high-thinking))
@@ -440,6 +442,35 @@ no post-enter confirmation: the text is sent exactly as typed.
   when possible.
 - Measured client-side from pi's events — providers don't report server-side timing.
 
+## Webcam (/cam, the cam tool, camshot)
+
+One webcam, one go2rtc service on the Windows host, every project sharing it. The binary, the service config,
+its logs and the snapshots all live in `~/.pi/agent/cam/` (`CAM_STATE_DIR` moves it) — **outside any repo**, so
+no project's `git status` ever shows camera noise. The manual is [docs/cam.md](docs/cam.md); the traps are
+written as comments in `extensions/cam.js`, in the function that would otherwise walk back into them.
+
+- **`cam` (tool)** — the agent-side path: one live frame returned **as an image block**, so it can state what it
+  actually sees instead of assuming. Parameters `src w h rotate cache force`; a skipped grab (cooldown) is not an
+  error and gets no image.
+- **`camshot` / `camprobe` (`bin/`)** — the bash-side path, and the one that makes the feature global: it works
+  from **any** folder (`bin/` is on PATH inside every sandbox because this repo is mounted read-only there),
+  prints the frame path, and the agent then `read`s it. `/cam` is a slash command *you* type, so it was never
+  reachable from bash.
+- **`/cam probe|list|grab|latest|watch|set|help`** — your switch. `/cam grab` is you asking, so it is not
+  throttled. `/cam watch on` takes **one frame per exchange you started** — armed by your typed message, fired
+  when the agent settles, rate-limited by `watch_min` (default 20 s). It is deliberately not a stream: a grab
+  loop armed on `message_end` re-armed itself and ate a whole session on 2026-11-28.
+- Config order: built-in defaults → `~/.pi/agent/cam.json` (the machine's camera) → `<project>/.pi/cam.json`
+  (this project's) → `CAM_*` env. Credentials have their own order ending in the service's own YAML
+  (`~/.pi/agent/cam/go2rtc.yaml`), and a password *derived* from a source is never copied into a project config.
+- The host service is installed and run **outside any repo**: `camhost -Cmd Install|Start|Status|Restart|Doctor|Devices|Check|Logs|Uninstall`
+  (`bin/camhost.ps1` / `.cmd` / `camhost` → `tools/cam-host.ps1`). `-RepoDir <path>` migrates an older
+  repo-based install, moving the binary, config, credentials and frames into the state home.
+- Behaviour skill: `skills/webcam-look/` — grab, look, state only what is in the frame, one frame per thing
+  worth looking at.
+
+Test: `node tools/test-cam.mjs` — 49 checks against a stub that gates non-loopback callers the way go2rtc does.
+
 ## What's inside
 
 ```
@@ -464,6 +495,9 @@ extensions/
                    (HUMBEL_PI_COMPACT_THINKING, /compact-think [level|keep|status]) — this is the
                    fix for "auto-compaction fails when thinking is high" (see
                    "Compaction at high thinking")
+  cam.js         /cam command + the `cam` tool + the shared camera helper: route probing, credentials,
+                   snapshots, watch mode, cooldown. Also imported by bin/camshot.mjs and bin/camprobe.mjs,
+                   which is why it exports the helper instead of registering only. See "Webcam" above.
   lib/             plain helper modules — excluded from extension auto-loading, register
                    nothing, and importable straight from the tests:
                    ask-loop.ts (answer/esc-back loop) · ask-flow.ts (ctx.ui wiring) ·
@@ -489,9 +523,14 @@ extensions/
 .githooks/pre-push   secret scan that runs on every push (this repo is public)
 bin/
   sbxpi, .ps1, .cmd  PATH launcher shims — `sbxpi` in any terminal/OS
+  camshot, .mjs, .cmd   one live frame from any folder (path printed; then `read` it) — the agent-side path
+  camprobe, .mjs, .cmd  the camera diagnostic: routes, streams, producers, a test snapshot
+  camhost, .ps1, .cmd   launcher shim for tools/cam-host.ps1 (the Windows host service controller)
 docs/
   sbxpi.md           sbxpi setup (per OS), sandbox management, gotchas
   handoff-compaction-thinking.md  the compaction-thinking fix: proof, host-side steps, gotchas
+  cam.md             the webcam manual: state home, config precedence, credentials, the sandbox path, the
+                     faults already paid for  docs/go2rtc.example.yaml  reference service config
 tools/
   sbx-pi.sh          one-command sandbox launcher — see "Real sandbox" above
   sbx-local-model.sh wires a sandbox's pi to the host's local model (mirrors the host's own
@@ -499,6 +538,11 @@ tools/
   sbx-model-hygiene.sh  drops non-local (third-party API) providers from the host models.json,
                      stamps the chat-template thinking shape, re-points every sandbox at the
                      host's selection — run it on the host
+  cam-host.ps1       the camera host installer/controller — writes ~/.pi/agent/cam/, owns the Windows
+                     service (Start/Stop/Restart/Status/Doctor/Devices/Check), migrates a legacy
+                     repo-based install with -RepoDir. Run on the Windows host, never in a container
+  test-cam.mjs       /cam + cam tool contract test against a gated stub service — 49 checks, no camera,
+                     no host service, no pi, and nothing it reads or writes touches a real config
   test-*.ts          regression tests — npx tsx tools/test-ask-flow.ts |
                      test-backlog-scroll.ts (needs pi's own node_modules on NODE_PATH) |
                      test-yolo.ts | test-secret-scan.ts | test-plan-state.ts |

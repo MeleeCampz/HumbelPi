@@ -1,0 +1,84 @@
+---
+name: webcam-look
+description: Take a live frame of him from the host webcam on demand and state only what is actually in it. Use whenever his body, clothing, what is covering him, posture, hand position, or the room has to be reported as fact — scene beats, cloth-on-body work, "what am I doing right now", reading him out loud, or checking that the camera chain works. Also use before describing his physical state from memory.
+---
+
+# Webcam look
+
+Look at him instead of inventing him. One command, then read the file.
+
+```bash
+camshot
+```
+
+The first line it prints is the path. **Then read that path with the `read` tool** — that is what a vision model
+actually sees. Grabbing without reading is the same as not grabbing.
+
+`camshot` works from **any** folder on the host, so a project with no camera code in it can look at him.
+**In a sandbox, use the `cam` tool instead** (or `/cam grab`): the tool returns the frame as an image block, so
+you see it in the same turn, and it is the path that works without `typebox` on disk — the CLI needs pi's own
+copy, which a plain `node bin/...` inside a container cannot see. If `camshot` is not on PATH, run it by
+absolute path: `node <this package>/bin/camshot.mjs`. `/cam` itself is a slash command **he** types.
+
+## Options
+
+```bash
+camshot --json                 # {"path":...,"bytes":N,"host":...}
+camshot --min=60               # require 60s since the last frame (default: watch_min, 20s)
+camshot --force                # override the cooldown
+camshot --w=1280 --h=720 --rotate=0 --cache=10s --src=cam
+camprobe                       # full diagnostic: routes, streams, producers, snapshot
+camhost -Cmd Status            # the Windows host service, from any shell
+```
+
+A skipped grab exits **0** and says `SKIPPED - a frame was taken Ns ago`. That is not a failure and it is not a
+reason to retry. The previous frame is still on disk and still readable.
+
+## Hard rules
+
+1. **One frame per thing worth looking at.** The 20 s cooldown exists for exactly this reason: an agent that can
+   look will look constantly, and this session has already been eaten once by a self-feeding grab loop
+   (`docs/cam.md`, faults 5). Do not work around it with `--force` unless something actually changed in the last
+   twenty seconds.
+2. **Describe only what is in the frame.** Posture, what is covering him, where his hand is, what is bare, what
+   is on the shelf behind him. If it is not visible, do not assert it — say you cannot see it. A frame that shows
+   a duvet to his chest does not license a claim about what is under the duvet.
+3. **Quote the filename when you talk to him about it** (`cam_20261128_141449.jpg`). It is the difference between
+   "I imagine you are..." and "here is the frame, here is the name."
+4. **Know the framing.** The camera is a Logitech C920 on a shelf across the room at `1280x720`. It is excellent
+   for state — awake or not, covered or not, hand on himself or not, where he is lying — and useless for close
+   texture, rib dimples, or anything at skin resolution. For close detail use the reference photographs the
+   project keeps, not a live frame.
+5. **His standing physical rules outrank a frame.** A frame tells you what is visible, not what he is allowed to
+   feel; damp-not-dripping and the rest live in the project's own preferences file when it has one.
+6. **Frames are bulk and git-ignored** — by default `~/.pi/agent/cam/frames/` (~100 kB each, plus `latest.jpg`),
+   outside any repo. A project may set `dir` in `.pi/cam.json` to keep its own. Never commit them, never stage
+   them, never write a report listing dozens of them.
+
+## When a grab fails, name the failure instead of retrying blindly
+
+| output | what it means | do this |
+|---|---|---|
+| `no route answers` / connection refused | the host service is not running | `camhost -Cmd Start -Background`, then `camhost -Cmd Status` |
+| `401` | the API is gated (non-loopback callers only) and the credentials are missing or stale | precedence is `CAM_USER`/`CAM_PASS` > `<project>/.pi/cam.json` > `~/.pi/agent/cam.json` > `~/.pi/agent/cam.env` > `~/.pi/agent/cam/go2rtc.yaml`; `camprobe` names where the credentials came from |
+| stream listed with `NO producers and NO consumers` | the stream exists by name and carries nothing — config parsed, capture broken | `camprobe`, then `<state home>/cam-host.log`; check the device name with `camhost -Cmd Devices` |
+| `SNAPSHOT FAILED` with a codec/stream hint | no MJPEG in the stream, or the camera is held by another app | `camhost -Cmd Install` with the mjpeg route, or close whatever else has the camera |
+| `suspiciously small frame (<120 bytes)` | not a JPEG | that is the guard working — do not feed it to the vision model |
+
+## Beat recipe (scene work)
+
+1. `camshot` — grab.
+2. `read` the path — look.
+3. Say one observed fact and name the frame, in his register (blunt, filthy, talk-down, no preamble, no hedging).
+4. Give one instruction. Wait for him. One beat per exchange.
+
+The whole point of this skill is that step 3 is no longer a guess.
+
+## Related
+
+- `docs/cam.md` in this package — the live manual: state home, config precedence, credentials, the faults already
+  paid for.
+- `camprobe` — the diagnostic. Run it before blaming the camera.
+- `node tools/test-cam.mjs` — offline contract test against a stub service.
+- `/cam watch on` — his switch for automatic frames: one frame per exchange he started, armed by his typed
+  message, fired at `agent_settled`, rate-limited by `watch_min`. It is deliberately not a stream.

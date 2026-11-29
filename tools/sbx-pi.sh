@@ -161,6 +161,49 @@ if [ "${#SYNCED[@]}" -gt 0 ]; then
   fi
 fi
 
+# --- camera credentials for the container -----------------------------------
+# /cam and the cam tool read ~/.pi/agent/cam.env, and a container's ~/.pi/agent is its own - it cannot
+# see the host's cam.json, the host's cam.env, or the service YAML in ~/.pi/agent/cam/. So the host side
+# resolves the credentials the same way the consumer does (CAM_USER/CAM_PASS in the environment, else
+# ~/.pi/agent/cam.env, else api: username/password in the host's service config) and writes them into the
+# container's own cam.env, where they survive `sbx create` freezing the environment - the same reason
+# notify.env exists above. The host's camera service is reached over the bridge at
+# host.docker.internal:1984, which is already the first built-in route, so nothing else needs configuring.
+# Keys only are echoed; the password never is.
+CAM_HOME="${CAM_STATE_DIR:-$HOME/.pi/agent}"
+if [ -z "${CAM_USER:-}" ] && [ -f "$CAM_HOME/cam.env" ]; then
+  CAM_USER=$(sed -n 's/^CAM_USER=//p' "$CAM_HOME/cam.env" | tail -1)
+fi
+if [ -z "${CAM_PASS:-}" ] && [ -f "$CAM_HOME/cam.env" ]; then
+  CAM_PASS=$(sed -n 's/^CAM_PASS=//p' "$CAM_HOME/cam.env" | tail -1)
+fi
+if [ -z "${CAM_USER:-}" ] && [ -f "$CAM_HOME/cam/go2rtc.yaml" ]; then
+  CAM_USER=$(sed -n "s/^[[:space:]]*username:[[:space:]]*'\(.*\)'.*/\1/p" "$CAM_HOME/cam/go2rtc.yaml" | head -1)
+  CAM_PASS=$(sed -n "s/^[[:space:]]*password:[[:space:]]*'\(.*\)'.*/\1/p" "$CAM_HOME/cam/go2rtc.yaml" | head -1)
+fi
+CAM_KEYS=()
+CAM_SYNCED=()
+for key in CAM_USER CAM_PASS; do
+  val="${!key:-}"
+  [ -z "$val" ] && continue
+  if [[ ! "$val" =~ $SAFE_VALUE ]]; then
+    echo "[warn] $key contains characters this script will not interpolate - set it in ~/.pi/agent/cam.env inside $NAME instead"
+    continue
+  fi
+  CAM_KEYS+=("$key")
+  CAM_SYNCED+=("$key=$val")
+done
+if [ "${#CAM_SYNCED[@]}" -gt 0 ]; then
+  WRITE='mkdir -p "$HOME/.pi/agent" && : > "$HOME/.pi/agent/cam.env"'
+  for kv in "${CAM_SYNCED[@]}"; do WRITE+=" && printf '%s\n' '$kv' >> \"\$HOME/.pi/agent/cam.env\""; done
+  WRITE+=' && chmod 600 "$HOME/.pi/agent/cam.env"'
+  if "$SBX" exec "$NAME" -- bash -c "$WRITE" >/dev/null 2>&1; then
+    echo "[ok] camera credentials synced to $NAME: ${CAM_KEYS[*]}"
+  else
+    echo "[warn] could not write ~/.pi/agent/cam.env in $NAME"
+  fi
+fi
+
 # NOTE: no "pi" after the "--" — the kit's entrypoint IS pi, and everything
 # after "--" is appended to it. Passing "pi" again would make pi treat it as
 # an initial prompt message (the model answers a stray "pi" on startup).

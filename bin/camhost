@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# camhost - launcher shim for Git Bash / WSL. Runs the Windows host service
+# controller through powershell.exe, so `camhost -Cmd Status` works from any
+# shell on this machine. See README -> "Webcam (/cam)".
+exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cd "$(dirname "$0")/../tools" && pwd)/cam-host.ps1" "$@"

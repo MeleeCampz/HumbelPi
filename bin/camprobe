@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# camprobe - launcher shim for Git Bash / WSL / Linux / macOS.
+exec node "$(cd "$(dirname "$0")" && pwd)/camprobe.mjs" "$@"

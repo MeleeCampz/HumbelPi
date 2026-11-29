@@ -1,8 +1,8 @@
 {
   "name": "humbel-pi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Humbel's personal pi coding agent setup: global extensions (guards/sandbox, backlog checklist, perf stats, working-task indicator, spellcheck, web search, ask-user).",
+  "description": "Humbel's personal pi coding agent setup: global extensions (guards/sandbox, backlog checklist, perf stats, working-task indicator, spellcheck, web search, ask-user, webcam /cam + the cam tool).",
   "keywords": [
     "pi-package"
   ],
@@ -13,11 +13,15 @@
       "extensions/guards.ts",
       "extensions/perf-stats.ts",
       "extensions/spellcheck.ts",
-    "extensions/select-editor.ts",
+      "extensions/select-editor.ts",
       "extensions/web-search.ts",
       "extensions/working-task.ts",
       "extensions/done-notify.ts",
-      "extensions/compaction-thinking.ts"
+      "extensions/compaction-thinking.ts",
+      "extensions/cam.js"
+    ],
+    "skills": [
+      "skills"
     ]
   }
 }

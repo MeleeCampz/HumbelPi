@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# camshot - launcher shim for Git Bash / WSL / Linux / macOS.
+# exec's camshot.mjs next to this file; node resolves the imports and the
+# package's node_modules from there. See README -> "Webcam (/cam)".
+exec node "$(cd "$(dirname "$0")" && pwd)/camshot.mjs" "$@"
