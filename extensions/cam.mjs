@@ -67,7 +67,7 @@ for (const k of ["NO_PROXY", "no_proxy"]) {
 const DEFAULTS = {
   hosts: ["http://host.docker.internal:1984", "http://127.0.0.1:1984", "http://localhost:1984"],
   stream: "cam",
-  screen_stream: "screen", // the desktop stream the host helper writes into the go2rtc config (exec + gdigrab)
+  // screen_stream removed: the screen tool now uses per-monitor streams (screen-1..screen-4)
   dir: "", // empty = the machine-level frames dir. A project may name one of its own (see dirOf).
   w: 0,
   h: 0,
@@ -208,7 +208,7 @@ function loadConfig(ctx) {
   // list outright, not "a host".
   const ENV_KEYS = {
     CAM_STREAM: "stream",
-    CAM_SCREEN_STREAM: "screen_stream",
+    // CAM_SCREEN_STREAM removed: screen tool uses screen-1..screen-4 streams
     CAM_DIR: "dir",
     CAM_W: "w",
     CAM_H: "h",
@@ -505,9 +505,9 @@ export default function (pi) {
           "grab [stream] [opts]  one JPEG into " + dirOf(ctx, cfg) + " (w= h= rotate= cache=)",
           "latest [n]            snapshots already on disk",
           "watch on|off|status   one frame per exchange he started (armed by a typed message, fired at agent_settled)",
-          "set k=v               stream screen_stream dir w h rotate cache hosts user pass watch_min",
+          "set k=v               stream dir w h rotate cache hosts user pass watch_min",
           `tool                    cam(src w h rotate cache force) - one live frame returned as an image`,
-          `tool                    screen(w rotate cache force) - one screenshot of the Windows desktop as an image`,
+          `tool                    screen(rotate cache force) - one screenshot per Windows monitor as images`,
           `config (project)      ${configFile(ctx)}`,
           `config (machine)      ${globalConfigFile()}`,   // <  project <  CAM_* env; see docs/cam.md
           `state home            ${stateHome()} (frames, go2rtc.yaml) - CAM_STATE_DIR moves it`,
@@ -685,47 +685,89 @@ export default function (pi) {
   pi.registerTool({
     name: "screen",
     label: "Screen",
-    description: "Grab ONE screenshot of the Windows desktop and return it as an image.",
-    promptSnippet: "Take one screenshot of the host's Windows desktop",
+    description: "Grab ONE screenshot of each Windows monitor and return them as images (one per monitor, detected at runtime).",
+    promptSnippet: "Take one screenshot of the host's Windows desktop (one image per monitor)",
     promptGuidelines: [
       "Use screen when what is on the Windows desktop has to be a fact rather than an assumption (a window, an error, a layout); describe only what the screenshot shows.",
       "Use screen at most once per thing worth looking at; a skipped grab (cooldown) is not an error and is not a reason to retry.",
       "A screen grab can contain private text and credentials - report what the task needs and do not copy secrets or personal content into the transcript.",
     ],
     parameters: Type.Object({
-      w: Type.Optional(Type.Number({ description: "width the host scales the virtual desktop to (default: the stream's own 2560)" })),
       rotate: Type.Optional(Type.Number({ description: "degrees, 0/90/180/270" })),
-      cache: Type.Optional(Type.String({ description: 'go2rtc cache window, e.g. "10s" - how stale the screenshot may be' })),
+      cache: Type.Optional(Type.String({ description: 'go2rtc cache window, e.g. "10s" - how stale the screenshots may be' })),
       force: Type.Optional(Type.Boolean({ description: "ignore the cooldown. A skip is not an error - reaching for this is the behaviour the cooldown exists to stop." })),
     }),
-    executionMode: "sequential", // same reason as cam: two looks in one round must not both pass the cooldown check
+    executionMode: "sequential", // multiple grabs in one round must not race on the cooldown
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const cfg = loadConfig(ctx);
-      const got = await takeFrame(ctx, cfg, { ...(params ?? {}), src: cfg.screen_stream || "screen" });
-      if (!got) {
+
+      // Probe available per-monitor streams. Try screen-1 through screen-4 and grab from each.
+      // Use the first grab for cooldown checking, then grab the rest with force to bypass cooldown.
+      const images = [];
+      let firstError = null;
+      let firstSkipped = null;
+
+      // Don't pass w (width) to per-monitor grabs - each monitor is captured at its native resolution
+      const { w: _w, ...safeParams } = params ?? {};
+
+      for (let i = 1; i <= 4; i++) {
+        const streamName = `screen-${i}`;
+        const grabOpts = { ...safeParams, src: streamName };
+        // For the first monitor, respect cooldown. For subsequent ones, force.
+        if (i > 1) grabOpts.force = true;
+
+        const got = await takeFrame(ctx, cfg, grabOpts);
+        if (!got) {
+          if (!firstError) firstError = streamName;
+          continue; // stream not available or error — stop probing
+        }
+        if (got.skipped) {
+          if (!firstSkipped) firstSkipped = got;
+          // If the first monitor was skipped, skip the whole tool call
+          if (i === 1) break;
+          continue;
+        }
+
+        // Got a valid frame
+        const b64 = readFileSync(got.path).toString("base64");
+        images.push({ type: "image", data: b64, mimeType: "image/jpeg" });
+      }
+
+      // If we got at least one image, return them all
+      if (images.length > 0) {
+        const textParts = [];
+        textParts.push(`${images.length} monitor screenshot(s)`);
+        return {
+          content: [
+            { type: "text", text: textParts.join("\n") },
+            ...images,
+          ],
+          details: { ok: true, skipped: false, monitors: images.length, path: "", bytes: 0, host: "" },
+        };
+      }
+
+      // No images at all
+      if (firstError) {
         return {
           content: [
             {
               type: "text",
-              text: "screen: no screenshot. Run /cam probe; a host installed before the screen stream existed needs `camhost -Cmd Install` once. Name the failure instead of retrying.",
+              text: `screen: no screenshot (stream ${firstError} unavailable). Run /cam probe; a host installed before the per-monitor streams existed needs \`camhost -Cmd Install\` once. Name the failure instead of retrying.`,
             },
           ],
           details: { ok: false, skipped: false, path: "", bytes: 0, host: "" },
         };
       }
-      if (got.skipped) {
+      if (firstSkipped) {
         return {
-          content: [{ type: "text", text: `SKIPPED: a frame was taken ${got.since}s ago (${got.path} is still on disk). Not an error.` }],
-          details: { ok: true, skipped: true, path: got.path, bytes: 0, host: "" },
+          content: [{ type: "text", text: `SKIPPED: a frame was taken ${firstSkipped.since}s ago (${firstSkipped.path} is still on disk). Not an error.` }],
+          details: { ok: true, skipped: true, path: firstSkipped.path, bytes: 0, host: "" },
         };
       }
-      const b64 = readFileSync(got.path).toString("base64");
+
       return {
-        content: [
-          { type: "text", text: `screenshot ${got.path} (${got.bytes} bytes) from ${got.host}` },
-          { type: "image", data: b64, mimeType: "image/jpeg" },
-        ],
-        details: { ok: true, skipped: false, path: got.path, bytes: got.bytes, host: got.host },
+        content: [{ type: "text", text: "screen: no screenshots. Unknown cause." }],
+        details: { ok: false, skipped: false, path: "", bytes: 0, host: "" },
       };
     },
   });

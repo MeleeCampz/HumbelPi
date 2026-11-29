@@ -31,11 +31,11 @@ than one rig (second camera, different device name) points `CAM_STATE_DIR` at a 
 Later wins. Three homes plus the environment:
 
 1. **built-in defaults** — hosts `host.docker.internal` → `127.0.0.1` → `192.168.178.96` (loopback second, so
-   the first probe from inside a container already works), `stream=cam`, `screen_stream=screen`,
+   the first probe from inside a container already works), `stream=cam`,
    `w=0 h=0 rotate=0 cache=""`, `watch=false`, `watch_min=20`, `dir=""`.
 2. **`~/.pi/agent/cam.json`** — the whole machine's camera: hosts, device/stream name, rotation, `watch_min`.
 3. **`<project>/.pi/cam.json`** — what this project decides: `dir` for its own frames, a different stream.
-4. **`CAM_*` env** — every config key, upper-cased: `CAM_STREAM`, `CAM_SCREEN_STREAM`, `CAM_DIR`, `CAM_W`,
+4. **`CAM_*` env** — every config key, upper-cased: `CAM_STREAM`, `CAM_DIR`, `CAM_W`,
    `CAM_H`, `CAM_ROTATE`, `CAM_CACHE`, `CAM_WATCH_MIN`, `CAM_WATCH=1`, plus the credentials (`CAM_USER`,
    `CAM_PASS`) and `CAM_STATE_DIR` for the whole state home. `CAM_URL` is special: it replaces the host list
    entirely — a forced route must not silently fall back to a host you did not ask about.
@@ -57,7 +57,7 @@ that broken config looks valid.
 | | what it is | cooldown |
 |---|---|---|
 | `cam` tool | returns the frame **as an image block** — the agent sees it in the same turn | `watch_min`, default 20 s |
-| `screen` tool | one screenshot of the Windows desktop (all monitors), also an image block | same clock as `cam` — one look budget |
+| `screen` tool | one screenshot per Windows monitor (auto-detected), all returned as image blocks | same clock as `cam` — one look budget |
 | `camshot` (bin) | writes the file, prints the path; you then `read` it (`--src=screen` for the desktop) | `watch_min`, default 20 s |
 | `/cam grab [stream]` | **he** asked, so it is never throttled (`/cam grab screen`) | none |
 | `/cam watch on` | one frame per exchange **he** started, fired at `agent_settled` | `watch_min` |
@@ -74,27 +74,36 @@ screenshot cannot overwrite the camera's latest frame (or the other way round).
 
 ## Screenshots of the desktop (`screen` tool)
 
-The desktop is just another go2rtc stream: `screen:`, produced by
-`exec:"<ffmpeg>" -f gdigrab -framerate 1 -i desktop -vf scale=2560:-2 -f mjpeg -q:v 5 - #video=mjpeg` —
-ffmpeg's **gdigrab** walks the whole virtual desktop (every monitor stitched, 2560 px wide after the scale),
-and `#video=mjpeg` is what lets `/api/frame.jpeg` cut a JPEG out of it.
+The `screen` tool returns ONE IMAGE PER MONITOR, detected at runtime. It uses per-monitor go2rtc
+streams (`screen-1` through `screen-4`) that each exec `tools/capture-screen.ps1` — a PowerShell script
+which:
+  1. Runs ONE gdigrab to get the full virtual desktop bounding box
+     (`Capturing whole desktop as WxHx32 at (ox,oy)`)
+  2. Derives individual monitor positions from the offset and dimensions:
+     * If `ox < 0`: a monitor on the left spanning from `(ox, oy)` with width `-ox`, height `H`
+     * Primary monitor at `(0, 0)` sized to a common resolution (`1920×1080`, `2560×1440`, etc.)
+     * Remaining space on the right forms additional monitors
+  3. Captures the specific monitor with gdigrab using `-offset_x`/`-offset_y`/`-video_size`
+  4. Outputs MJPEG to stdout for go2rtc to serve
+  The detection result is cached (`<state home>/screen-layout.json`) so only the first stream startup
+  probes; subsequent starts read the cache immediately.
 
-- **The `screen` tool** (`w`, `rotate`, `cache`, `force`) returns one screenshot as an image block. It shares
-  `takeFrame` and the one `.snap.lock` clock with `cam` — a camera grab and a screenshot draw on the same
-  look budget, because two cooldowns is how the grab loop comes back. `/cam grab screen` works by hand.
+- **The `screen` tool** (`rotate`, `cache`, `force`) returns one image block per detected monitor.
+  It shares `takeFrame` and the one `.snap.lock` clock with `cam` — a camera grab and a screenshot draw
+  on the same look budget.
 - **Config-only, by go2rtc's design.** `PUT /api/streams` with an `exec:` source is refused
   (`400 streams: source from insecure producer`) — a remote API must not be able to start processes. The
-  stream therefore exists only in the generated yaml, so a host installed **before** this feature needs one
+  streams therefore exist only in the generated yaml, so a host installed **before** this feature needs one
   `camhost -Cmd Install` before the tool can work; its failure message says so.
-- **Cost shape:** 1 fps snapshot feed. The producer exits when nothing consumes it → idle is free; the first
-  grab after idle is ~2 s (ffmpeg starts, gdigrab opens, one frame encodes), then `cache=10s` serves instant
-  repeats. A 2560-wide JPEG is ~250 KB.
-- **Privacy:** the screen is more sensitive than the camera. It is gated by the same `api.username` Basic auth
-  (non-loopback callers only), and the tool's guidelines tell the model to report what the task needs without
-  copying secrets or private text into the transcript. `gdigrab` cannot capture the lock screen or UAC
-  prompts — those come back black.
-- Monitors: one stitched frame. Per-monitor streams are a possible later addition (`gdigrab -offset_x/-y
-  -video_size`, generated from the layout); the tool takes `w` only.
+- **Cost shape:** 1 fps snapshot feed per monitor stream. Each producer exits when nothing consumes it →
+  idle is free; the first grab after idle is ~2 s (detection + gdigrab init), then `cache=10s` serves
+  instant repeats. Each per-monitor JPEG is roughly 100-500 KB depending on resolution and content.
+- **Privacy:** the screen is more sensitive than the camera. It is gated by the same `api.username` Basic
+  auth (non-loopback callers only), and the tool's guidelines tell the model to report what the task needs
+  without copying secrets or private content into the transcript. `gdigrab` cannot capture the lock screen
+  or UAC prompts — those come back black.
+- **Detection works for side-by-side and portrait+landscape layouts; stacked or non-rectangular
+  arrangements may need manual layout configuration.**
 
 `/cam` subcommands: `probe`, `list`, `grab [stream] [w= h= rotate= cache=]`, `latest [n]`,
 `watch on|off|status`, `set k=v`, `help`. The `set` keys are the config keys, and `hosts=` splits on commas.

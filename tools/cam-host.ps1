@@ -357,19 +357,17 @@ function Write-Config() {
     $yaml += "    - " + (& $qy $src) + "   # bare percent-encoded name, no quotes: go2rtc adds the -i quotes and turns video_size/framerate into CLI flags`r`n"
     $yaml += "    # the #video=mjpeg on that line is the consumer that puts MJPEG in the stream - frame.jpeg needs it`r`n"
     $yaml += "`r`n"
-    # Desktop screenshots, as a second stream. ffmpeg's gdigrab walks the WHOLE virtual desktop (every
-    # monitor stitched), scaled down so a frame is ~150 kB instead of several MB. This is an exec: producer,
-    # and go2rtc refuses exec: producers added through its API - PUT /api/streams answers
-    #   400 streams: source from insecure producer
-    # (a remote API must not be able to start arbitrary processes). So it can only live here, in the config
-    # file this script owns - which is also why a host installed before this stream existed needs one more
-    # `-Cmd Install` before the screen tool works. framerate 1 is a snapshot feed, not a video: the producer
-    # stops when nothing is consuming it, so idle costs nothing, and the first grab costs ~2 s while ffmpeg
-    # starts. #video=mjpeg is what makes /api/frame.jpeg able to cut a JPEG out of it.
-    $screenCmd = "exec:`"$ff`" -hide_banner -loglevel error -f gdigrab -framerate 1 -i desktop -vf scale=2560:-2 -f mjpeg -q:v 5 - #video=mjpeg"
-    $yaml += "  # screenshots of the desktop: the `screen` stream (all monitors, scaled). Read-only consumer: the screen tool`r`n"
-    $yaml += "  screen:`r`n"
-    $yaml += "    - " + (& $qy $screenCmd) + "`r`n"
+    # Per-monitor screen streams (screen-1 through screen-4). Each exec's a PowerShell script that
+    # auto-detects the monitor layout (from the gdigrab full-desktop bounding box) and captures the
+    # specific monitor via gdigrab with the correct offset and video_size. The --cache param shares
+    # the detection result across streams so only the first startup probes the desktop.
+    $captureCmd = Join-Path $ScriptDir "capture-screen.ps1"
+    for ($i = 1; $i -le 4; $i++) {
+        $yaml += "  # screen-$i: monitor $i (detected at runtime: gdigrab offset_x/offset_y/video_size)`r`n"
+        $yaml += "  screen-$i:`r`n"
+        $psLine = "exec:`"powershell`" -NoProfile -File `"`$($captureCmd)`"` -Monitor $i -Cache `"`$($StateDir)\screen-layout.json`"` #video=mjpeg"
+        $yaml += "    - " + (& $qy $psLine) + "`r`n"
+    }
     $yaml += "`r`n"
     $yaml += "# rtsp stays on loopback: media is served over HTTP on the api port.`r`n"
     $yaml += "rtsp:`r`n"
