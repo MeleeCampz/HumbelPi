@@ -313,20 +313,28 @@ and is edited by both sides without leaving the TUI.
   you back on the four outcomes when you press `esc`, with the cursor back on Approve. Reviewing is
   not read-only: if you fix a step while you are there, that edit is committed like any other and is
   named in the implementation instruction when you then approve. Nothing but the exact Approve row
-  starts implementation.
+  starts implementation. **File mode has the same 👀 row** (#21) — it opens the pinned markdown in the
+  overlay read-only and returns to the same list, so reading the whole plan never costs you the dialog.
 - Approving a console plan ends planning mode but keeps the plan **live while it is implemented**: the
   panel stays, each user message carries the remaining steps, and the model marks steps done as it goes
   — so a long implementation cannot drift off the checklist you approved. When the last step is
   settled the plan **dismisses itself**: the panel disappears, the `📋▶` title and footer markers drop,
   the `[PLAN IMPLEMENTING]` frame stops being sent, one "plan complete" notice is printed, and the
-  console is just a console again. The document itself is not thrown away — `/plan view`,
+  console is just a console again. **While implementing, the working indicator names the step** (#21) —
+  `implementing #7 (7/12) — …`, re-derived from the document so it cannot disagree with the panel — and
+  the completion notice is a one-line **recap**: steps done/dropped plus how many files the run wrote.
+  The document itself is not thrown away — `/plan view`,
   `/plan status` and `/plan export` still read the finished plan, so "what was I supposed to have
   done" is answerable after the fact.
 - **A finished plan does not shadow the next one.** The moment you start planning again (`/plan tui`,
   `/plan on`, or the backlog's *Plan these (console plan)*), a checklist whose steps are all settled
   (`done` **or** `dropped`) and that is no longer being implemented is **retired**: it moves to its own
   slot in the session state and a FRESH empty document is bound to the new task, so the panel shows
-  only the new plan and the model starts with no stale steps. `/plan view last` opens the retired plan
+  only the new plan and the model starts with no stale steps. **The archive is a history, and it lives
+  on disk** (#23): each retired plan also lands as `.pi/plans/<date>-<slug>.md`, the session keeps the
+  last 10, and `/plan view last [n]` / `/plan export last [n] [file]` walk back through them. Starting a
+  fresh console plan while an archive exists **offers to bring it back** as the current plan (or start
+  fresh) instead of silently discarding it. `/plan view last` opens the retired plan
   in the same overlay but **read-only** — same scrolling, same `w`, while `e`/`a`/`x`/`D`/`[`/`]`/`⏎`
   answer "an archived plan is read-only — `/plan export last [file]` saves it as markdown, `/plan view`
   edits the live one", and closing reports zero edits. `/plan export last [file]` writes it out

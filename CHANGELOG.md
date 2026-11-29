@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.3 — 2026-11-29
+
+### Plan review, implementing feedback, and a real archive (#21, #23)
+
+- **👀 Review the full plan first, in FILE mode too** (#21). The pinned markdown opens in the same
+  `/plan view` overlay the console plan uses — read-only, because the file is the human's document — and
+  `esc` returns to the same Approve / Keep planning / Pause / Exit list. Only the exact Approve row still
+  implements.
+- **The working indicator follows the plan** (#21). While an approved console plan is implemented the
+  spinner reads `implementing #7 (7/12) — …`, re-derived from the document on every `plan_doc` write so
+  it cannot disagree with the panel; it is cleared when the plan settles.
+- **Completion is recapped** (#21). The `✅ Plan complete` notice now names steps done/dropped and how
+  many files the run wrote (edit/write targets are recorded while executing, in memory).
+- **A deeper, durable archive** (#23). Every retired console plan is written to
+  `.pi/plans/<date>-<slug>.md` (`extensions/lib/plan-archive.ts`), session state keeps the newest 10
+  (`planDocHistory`, with `planDocPrevious` still naming the newest for compatibility), and
+  `/plan view last [n]` / `/plan export last [n] [file]` walk back through them. Retiring never
+  overwrites a same-minute file.
+- **A fresh console start offers the archive back** (#23): with an archived plan present, `/plan tui`
+  asks whether to start fresh or bring the archived plan back as the current one (removing it from the
+  archive). A half-finished draft is still never retired — starting never destroys work in progress.
+- Tests: `tools/test-plan-archive.ts` (9 checks) and new history checks in `tools/test-plan-state.ts`
+  (182 total). `tsc` clean, all 14 suites green.
+
 ## 0.4.2 — 2026-11-29
 
 ### Multi-line answers in the free-text dialogs (#26)

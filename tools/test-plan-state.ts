@@ -46,7 +46,10 @@ import {
 	planningRulesText,
 	bindConsolePlanForStart,
 	planRetiredOf,
+	pushRetiredPlan,
+	retiredPlanAt,
 	retiredPlanOf,
+	retiredPlansOf,
 	type PlanAction,
 	type PlanView,
 } from "../extensions/lib/plan-state.ts";
@@ -384,6 +387,16 @@ void (() => {
 	check("with no archive it says so", retiredPlanOf(staleOff) === null);
 	check("file mode has no archive", retiredPlanOf({ ...staleOff, planStyle: "file", planDocPrevious: done }) === null);
 	check("the archive never makes a plan visible in the panel", planPanelVisibleOf({ ...staleOff, planDoc: null, planDocPrevious: done }) === false);
+
+	// #23: the archive is a short HISTORY now (the disk copy keeps every one).
+	const histView: PlanView = { ...staleOff, planDoc: null, planDocPrevious: done, planDocHistory: [done, half!] };
+	check("retiredPlansOf reads the history newest-first", retiredPlansOf(histView).length === 2 && retiredPlansOf(histView)[0] === done);
+	check("retiredPlanAt walks back through it", retiredPlanAt(histView, 1) === half && retiredPlanAt(histView, 2) === null);
+	check("a legacy planDocPrevious-only state is a one-entry history", retiredPlansOf({ ...staleOff, planDoc: null, planDocPrevious: done }).length === 1);
+	const capView: PlanView = { ...staleOff, planDoc: null, planDocPrevious: null, planDocHistory: [] };
+	for (let i = 0; i < 12; i++) pushRetiredPlan(capView, { ...done, title: `p${i}` }, 10);
+	check("pushRetiredPlan caps the history", retiredPlansOf(capView).length === 10, String(retiredPlansOf(capView).length));
+	check("and keeps planDocPrevious naming the newest", retiredPlanOf(capView)?.title === "p11", retiredPlanOf(capView)?.title);
 
 	// Disk: the archive survives exactly like the plan does.
 	const sid = `test-plan-retire-${Date.now()}`;

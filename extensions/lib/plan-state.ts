@@ -70,6 +70,8 @@ export interface PlanView {
 	 * the markers, the frames or the model-facing messages.
 	 */
 	planDocPrevious?: PlanDoc | null;
+	/** #23: the retired-plan history, newest first (planDocPrevious is always the newest entry). */
+	planDocHistory?: PlanDoc[] | null;
 }
 
 export interface PlanTransition {
@@ -143,9 +145,34 @@ export function planRetiredOf(v: PlanView): boolean {
 	return !planExecutingOf(v);
 }
 
-/** #22: the retired plan of this console, or null. Console mode only, like consolePlanOf. */
+/** #22/#23: the retired plans of this console, newest first, or [] — console mode only, like consolePlanOf. */
+export function retiredPlansOf(v: PlanView): PlanDoc[] {
+	if (planStyleOf(v) !== "tui") return [];
+	const h = Array.isArray(v.planDocHistory) ? v.planDocHistory.filter((d): d is PlanDoc => !!d) : [];
+	if (h.length > 0) return h;
+	return v.planDocPrevious ? [v.planDocPrevious] : [];
+}
+
+/** #23: the {index}-th newest retired plan (0 = the newest), or null. */
+export function retiredPlanAt(v: PlanView, index: number): PlanDoc | null {
+	return retiredPlansOf(v)[index] ?? null;
+}
+
+/** #22: the retired plan of this console, or null (#23: history[0], i.e. the newest). */
 export function retiredPlanOf(v: PlanView): PlanDoc | null {
-	return planStyleOf(v) === "tui" ? v.planDocPrevious ?? null : null;
+	return retiredPlanAt(v, 0);
+}
+
+/**
+ * #23: move a finished plan into the archive — onto the history AND into planDocPrevious in the
+ * same write, so `retiredPlanOf` (and everything built on it) keeps naming the newest entry. The
+ * history is capped; the disk copy (plan-archive.ts) keeps every one. Mutates the view in place,
+ * like applyPlanTransition.
+ */
+export function pushRetiredPlan(v: PlanView, doc: PlanDoc, cap = 10): void {
+	const list = [doc, ...retiredPlansOf(v).filter((d) => d !== doc)].slice(0, cap);
+	v.planDocHistory = list;
+	v.planDocPrevious = list[0] ?? null;
 }
 
 /**

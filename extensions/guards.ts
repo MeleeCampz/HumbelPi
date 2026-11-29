@@ -105,7 +105,10 @@ import {
 	planStyleOf,
 	planTitleMarker,
 	planTransition,
+	pushRetiredPlan,
+	retiredPlanAt,
 	retiredPlanOf,
+	retiredPlansOf,
 	planningPausedSteer,
 	planningExitedSteer,
 	planningResumeText,
@@ -145,6 +148,9 @@ import {
 	type PlanStyle,
 } from "./lib/plan-doc";
 import { createPlanEditor, planPlainLines, type PlanEditorClose, type PlanEditorTheme, type PlanSection } from "./lib/plan-view";
+// #23: retired plans are also written to <cwd>/.pi/plans/ as markdown, so a permanent copy survives
+// the session-state history cap and the 30-day state prune.
+import { archivePlanToDisk } from "./lib/plan-archive";
 // #47: the ask_user dialog shows the plan read-only; this is how it reaches the viewer without owning it.
 import { setPlanSeam } from "./lib/plan-seam";
 
@@ -474,6 +480,36 @@ function verifyPlanFlag(ctx: ExtensionContext, sid: string, expected: PlanFlag):
  */
 let planPanelSignature: string | null = null;
 
+// ── #21: the plan drives the working indicator, and completion recaps what ran ──────────────────
+
+/**
+ * #21: while an approved console plan is being implemented, the WORKING INDICATOR names the step
+ * being worked on ("implementing 3/12 — #7 …"), so the position is visible even when the live
+ * panel is off or scrolled away. The model's own working_task calls lose to this on purpose while
+ * a checklist is executing: the plan position is the more useful line, and it is re-derived from
+ * the document on every plan_doc write, so it cannot go stale against the panel.
+ */
+function refreshImplementingIndicator(ctx: ExtensionContext, ss: SessionState): void {
+	if (!ctx.hasUI) return;
+	try {
+		if (!planExecutingOf(ss)) return; // never clobber the model's own working_task when no plan runs
+		const steps = consolePlanOf(ss)?.steps ?? [];
+		const at = steps.findIndex((s) => s.status === "doing") >= 0 ? steps.findIndex((s) => s.status === "doing") : steps.findIndex((s) => s.status === "open");
+		if (at < 0) { ctx.ui.setWorkingMessage?.(); return; }
+		const s = steps[at]!;
+		ctx.ui.setWorkingMessage?.(`implementing #${s.id} (${at + 1}/${steps.length}) — ${s.text.slice(0, 60)}`);
+	} catch { /* non-interactive mode */ }
+}
+
+/** #21: files this console's implementing run wrote, for the completion recap. Bounded, in memory. */
+const touchedFilesBySession = new Map<string, Set<string>>();
+function recordTouchedFile(sid: string, file: string): void {
+	let set = touchedFilesBySession.get(sid);
+	if (!set) { set = new Set(); touchedFilesBySession.set(sid, set); }
+	set.add(file);
+	if (touchedFilesBySession.size > 50) for (const k of touchedFilesBySession.keys()) { if (k !== sid) { touchedFilesBySession.delete(k); break; } }
+}
+
 /**
  * #18: settle a plan that has finished. One call site does everything: the frame stops, the panel is
  * removed, the 📋▶ title/footer markers drop, and the user is told once.
@@ -492,11 +528,17 @@ function settleFinishedPlan(ctx: ExtensionContext): boolean {
 	if (!planFinishedOf(ss)) return false;
 	const doc = consolePlanOf(ss)!;
 	const p = planProgress(doc);
+	// #21: completion gets a one-line recap, and it includes the files the run actually wrote. The
+	// set is in-memory (a restart loses it — the recap then simply omits the file half).
+	const touched = [...(touchedFilesBySession.get(sid) ?? [])].map((f) => path.basename(f));
+	touchedFilesBySession.delete(sid);
 	updateSessionState(sid, s => { s.planExecuting = false; });
 	applyTitle(ctx);
 	if (ctx.hasUI) {
+		try { ctx.ui.setWorkingMessage?.(); } catch { /* non-interactive */ }
+		const files = touched.length ? ` Files touched: ${touched.length} (${touched.slice(0, 3).join(", ")}${touched.length > 3 ? ", …" : ""}).` : "";
 		ctx.ui.notify(
-			`✅ Plan complete — ${p.done}/${p.total} done${p.dropped ? `, ${p.dropped} dropped` : ""}. Its panel, frame and title markers are gone; /plan view still reads the finished plan, /plan tui starts a new one.`,
+			`✅ Plan complete — ${p.done}/${p.total} done${p.dropped ? `, ${p.dropped} dropped` : ""}.${files} Its panel, frame and title markers are gone; /plan view still reads the finished plan, /plan tui starts a new one.`,
 			"info",
 		);
 	}
@@ -517,6 +559,10 @@ function refreshPlanPanel(ctx: ExtensionContext): void {
 	if (!ctx.hasUI) return;
 	const sid = ctx.sessionManager.getSessionId();
 	const ss = loadSessionState(sid);
+	// #21: every plan transition and every plan_doc write passes through here, so this is the one
+	// place the implementing indicator is (re)derived. Before the signature check on purpose: the
+	// indicator depends on step status, which the panel signature also tracks but not identically.
+	refreshImplementingIndicator(ctx, ss);
 	const doc = consolePlanOf(ss);
 	// #18: visibility is part of the signature, so a plan that FINISHES re-runs this function and the
 	// widget is actually removed — without it the sig change would re-register the same panel and the
@@ -783,6 +829,13 @@ export default function (pi: ExtensionAPI) {
 		const ss = loadSessionState(ctx.sessionManager.getSessionId());
 		const cwd = ctx.cwd;
 
+		// #21: while an approved console plan is being implemented, remember which files the run writes
+		// so the completion recap can name them. Purely observational — the guards below still decide.
+		if (planExecutingOf(ss) && (event.toolName === "write" || event.toolName === "edit")) {
+			const tp = typeof event.input?.path === "string" ? path.resolve(cwd, event.input.path) : "";
+			if (tp) recordTouchedFile(ctx.sessionManager.getSessionId(), tp);
+		}
+
 		// ── 0. planning mode (per-session, #4): only the pinned plan file may be written ──
 		// #9: asks planGuardArmed() instead of reading ss.planMode, so "PAUSED behaves like a
 		// normal console" is decided in ONE place (./lib/plan-state) and tested there.
@@ -1016,12 +1069,42 @@ export default function (pi: ExtensionAPI) {
 			 * the same transition, both end with the finish_plan reminder — only the plan object and the
 			 * wording differ.
 			 */
-			const startPlanning = (style: PlanStyle, task: string): void => {
+			const startPlanning = async (style: PlanStyle, task: string): Promise<void> => {
 				const resumed = planFlagOf(ss) === "paused";
+				// #23: a FRESH console start with an archive offers to bring the archived plan back as the
+				// current one (the old answer was "/plan import last"). Only in a real TUI, and never while
+				// resuming — resume already keeps its own plan.
+				if (style === "tui" && !resumed && ctx.hasUI && retiredPlansOf(ss).length > 0) {
+					const pick = retiredPlansOf(ss)[0]!;
+					const pp = planProgress(pick);
+					const label = `↩️ Bring back "${(pick.title || "untitled").slice(0, 50)}" (${pp.done}/${pp.total} settled)`;
+					const choice = await ctx.ui.select(
+						`An archived plan exists: "${pick.title || "untitled"}" (${pp.done}/${pp.total} steps settled). Start fresh, or bring it back as the current plan?`,
+						["🆕 Start a fresh plan", label],
+					);
+					if (choice === label) {
+						updateSessionState(sid, s => {
+							// Bringing it back removes it from the archive: it is the live plan again.
+							const rest = retiredPlansOf(s).filter((d) => d !== pick);
+							s.planDocHistory = rest;
+							s.planDocPrevious = rest[0] ?? null;
+							s.planDoc = pick;
+							s.planStyle = "tui";
+							s.planFile = null;
+							applyPlanTransition(s, "on");
+						});
+						applyTitle(ctx);
+						verifyPlanFlag(ctx, sid, "on");
+						refreshPlanPanel(ctx);
+						ctx.ui.notify(`📋 Brought back the archived plan "${pick.title || "untitled"}" — it is the live plan again (all its steps are settled; add the ones you missed). /plan view to edit.`, "info");
+						pi.sendUserMessage(`${consolePlanningRulesText(pick, { task: task || undefined })} ${finishPlanReminder()}`, { deliverAs: "followUp" });
+						return;
+					}
+				}
 				// #22: the finished plan this start archived, if any — reported after the write lands.
 				// A holder object, not a plain let: TypeScript narrows a `let x: T | null = null` that is only
 				// assigned inside a callback back to `null` at the read site.
-				const retired: { doc: PlanDoc | null } = { doc: null };
+				const retired: { doc: PlanDoc | null; file?: string | null } = { doc: null };
 				const saved = updateSessionState(sid, s => {
 					s.planStyle = style;
 					// #22: bind BEFORE the transition, because the bind rule reads the CURRENT flag: a paused
@@ -1037,7 +1120,7 @@ export default function (pi: ExtensionAPI) {
 						// /plan tui must still have something to draft into.
 						s.planDoc = bound!.doc;
 						if (bound!.retired) {
-							s.planDocPrevious = bound!.retired;
+							pushRetiredPlan(s, bound!.retired);
 							retired.doc = bound!.retired;
 						}
 						s.planFile = null; // no pin: in console mode there is no exempt file, on purpose
@@ -1048,6 +1131,10 @@ export default function (pi: ExtensionAPI) {
 				});
 				ss.planFile = saved.planFile; // the messages below quote what is actually bound
 				ss.planDoc = saved.planDoc;
+				// #23: also write the retired plan into the project as markdown, so the history cap (and the
+				// 30-day state prune) cannot lose it. Best-effort — a failed write never blocks the start.
+				const retiredFile = retired.doc ? archivePlanToDisk(ctx.cwd, retired.doc) : null;
+				retired.file = retiredFile;
 				applyTitle(ctx);
 				verifyPlanFlag(ctx, sid, "on"); // #1/#9 mirror of the ON side (backlog #11)
 				refreshPlanPanel(ctx); // #16: the console-plan panel appears together with the plan
@@ -1063,7 +1150,7 @@ export default function (pi: ExtensionAPI) {
 					// cleared before it ever gets a frame — press s watched the FIRST start's status paint and
 					// this one vanish. The model also needs the fact: the retired checklist is not this plan.
 					const retiredLine = retired.doc
-						? `🗂 The plan previously planned in this console ("${retired.doc.title || "untitled"}", ${planProgress(retired.doc).done}/${planProgress(retired.doc).total} steps settled) has been RETIRED so this one starts fresh. It is archived, not this plan: you cannot reach it with plan_doc, and I can read it with /plan view last or save it with /plan export last.`
+						? `🗂 The plan previously planned in this console ("${retired.doc.title || "untitled"}", ${planProgress(retired.doc).done}/${planProgress(retired.doc).total} steps settled) has been RETIRED so this one starts fresh. It is archived, not this plan: you cannot reach it with plan_doc, and I can read it with /plan view last or save it with /plan export last.${retired.file ? ` A permanent copy is at ${path.relative(ctx.cwd, retired.file) || retired.file}.` : ""}`
 						: "";
 					// No separate notify for it: measured in press s, a status line raised here never gets a
 					// frame (the console is about to start its turn), so a second message would be dead code
@@ -1118,7 +1205,7 @@ export default function (pi: ExtensionAPI) {
 								: []),
 							...(doc?.task ? [`task: ${doc.task}`] : []),
 							// #22: the archive is named where you would otherwise wonder about it.
-							...(retiredPlanOf(ss) ? (() => { const r = retiredPlanOf(ss)!; const rp = planProgress(r); return [`Archived plan: "${r.title || "untitled"}" (${rp.done}/${rp.total} settled) — /plan view last reads it, /plan export last [file] saves it.`]; })() : []),
+							...(retiredPlanOf(ss) ? (() => { const r = retiredPlanOf(ss)!; const rp = planProgress(r); const n = retiredPlansOf(ss).length; return [`Archived plan: "${r.title || "untitled"}" (${rp.done}/${rp.total} settled)${n > 1 ? ` — ${n} in the history` : ""}, also under .pi/plans/ — /plan view last [n] reads it, /plan export last [n] [file] saves it.`]; })() : []),
 							// #23: same for the document half of the live plan — /plan status is where you look when
 							// you can see a plan exists but not what is in it.
 							...(doc?.brief && briefRows
@@ -1166,7 +1253,7 @@ export default function (pi: ExtensionAPI) {
 						else ctx.ui.notify(planStatusLine(ss), "info");
 						break;
 					}
-					startPlanning("tui", target);
+					await startPlanning("tui", target);
 					break;
 				}
 
@@ -1181,7 +1268,7 @@ export default function (pi: ExtensionAPI) {
 						else ctx.ui.notify(planStatusLine(ss), "info");
 						break;
 					}
-					startPlanning("file", target);
+					await startPlanning("file", target);
 					break;
 				}
 
@@ -1191,9 +1278,19 @@ export default function (pi: ExtensionAPI) {
 				case "edit":
 				case "show": {
 					// #22: `/plan view last` reads the RETIRED plan — the finished checklist that was moved aside
-					// when a new plan started. Read-only, and it steers nothing on close: a viewer changed nothing.
-					if (/^(last|previous|prev|archived)$/i.test(target.trim())) {
-						await openConsolePlanViewer(sid, ctx, ss, { retired: true });
+					// when a new plan started. #23: an optional index (`last 2`) walks back through the history.
+					// Read-only, and it steers nothing on close: a viewer changed nothing.
+					const lastView = /^(last|previous|prev|archived)(?:\s+(\d+))?$/i.exec(target.trim());
+					if (lastView) {
+						const idx = Math.max(1, parseInt(lastView[2] ?? "1", 10) || 1) - 1;
+						const archiveCount = retiredPlansOf(ss).length;
+						if (idx >= archiveCount) {
+							ctx.ui.notify(archiveCount === 0
+								? "No archived plan in this console yet. A plan finishes, you start a new one, and the finished checklist moves to /plan view last."
+								: `Only ${archiveCount} archived plan(s) in this console — /plan view last 1 … last ${archiveCount}.`, "warning");
+							break;
+						}
+						await openConsolePlanViewer(sid, ctx, ss, { retired: true, index: idx });
 						break;
 					}
 					await openConsoleEditor(sid, ctx, ss);
@@ -1271,8 +1368,12 @@ export default function (pi: ExtensionAPI) {
 					// genuinely named "last" is addressed as ./last.
 					const exportArgs = target.trim().split(/\s+/);
 					const exportLast = /^(last|previous|prev|archived)$/i.test(exportArgs[0] ?? "");
-					const exportFile = (exportLast ? exportArgs.slice(1).join(" ") : target).trim();
-					const doc = exportLast ? retiredPlanOf(ss) : consolePlanOf(ss);
+					// #23: `/plan export last [n] [file]` — a numeric second token is the history index, the
+					// rest is the destination. A file genuinely named "last" is addressed as ./last.
+					const hasIdx = exportLast && /^\d+$/.test(exportArgs[1] ?? "");
+					const exportIdx = hasIdx ? Math.max(1, parseInt(exportArgs[1]!, 10)) - 1 : 0;
+					const exportFile = (exportLast ? exportArgs.slice(hasIdx ? 2 : 1).join(" ") : target).trim();
+					const doc = exportLast ? retiredPlanAt(ss, exportIdx) : consolePlanOf(ss);
 					if (!doc) {
 						ctx.ui.notify(exportLast
 							? "Nothing to export — this console has no archived plan yet. A plan finishes, you start a new one, and the finished checklist moves to /plan view last."
@@ -1576,7 +1677,7 @@ export default function (pi: ExtensionAPI) {
 		return closed ?? null;
 	}
 
-	async function openConsolePlanViewer(sid: string, ctx: ExtensionContext, ss: SessionState, view: { retired?: boolean; section?: PlanSection } = {}): Promise<PlanEditorClose | null> {
+	async function openConsolePlanViewer(sid: string, ctx: ExtensionContext, ss: SessionState, view: { retired?: boolean; section?: PlanSection; index?: number } = {}): Promise<PlanEditorClose | null> {
 		// #22: two documents, one viewer. Without `retired` this is the live plan (editable, and its edits
 		// are reported to the model by the caller). With it, it is the ARCHIVED plan: read-only, and the
 		// host's apply refuses instead of writing — a viewer must not be able to touch the checklist of a
@@ -1584,8 +1685,8 @@ export default function (pi: ExtensionAPI) {
 		const archived = view.retired === true;
 		const source: PlanViewSource = archived
 			? {
-				getDoc: () => retiredPlanOf(loadSessionState(sid)),
-				apply: () => ({ ok: false, doc: retiredPlanOf(loadSessionState(sid)) ?? newPlanDoc(), log: "an archived plan is read-only", reason: "read-only" }),
+				getDoc: () => retiredPlanAt(loadSessionState(sid), view.index ?? 0),
+				apply: () => ({ ok: false, doc: retiredPlanAt(loadSessionState(sid), view.index ?? 0) ?? newPlanDoc(), log: "an archived plan is read-only", reason: "read-only" }),
 				readOnlyHint: "this plan is finished and kept for reference. /plan export last [file] saves a copy of it.",
 				emptyMessage: "No archived plan in this console yet. A finished plan is archived when you start planning again — /plan status shows what is archived.",
 			}
@@ -1855,7 +1956,7 @@ export default function (pi: ExtensionAPI) {
 				if (r.ok) {
 					s.planDoc = r.doc;
 					s.planStyle = "tui";
-					if (archiveOnReset) s.planDocPrevious = archiveOnReset;
+				if (archiveOnReset) pushRetiredPlan(s, archiveOnReset);
 				}
 			});
 			const out = res as PlanOpResult | null;
@@ -1863,7 +1964,8 @@ export default function (pi: ExtensionAPI) {
 			refreshPlanPanel(ctx);
 			if (archiveOnReset && out.ok) {
 				const p = planProgress(archiveOnReset);
-				ctx.ui.notify(`🗂 plan_doc reset archived the finished plan "${archiveOnReset.title || "untitled"}" (${p.done}/${p.total} steps) instead of dropping it — /plan view last reads it, /plan export last [file] saves it.`, "info");
+				const savedTo = archivePlanToDisk(ctx.cwd, archiveOnReset);
+				ctx.ui.notify(`🗂 plan_doc reset archived the finished plan "${archiveOnReset.title || "untitled"}" (${p.done}/${p.total} steps) instead of dropping it — /plan view last reads it, /plan export last [file] saves it.${savedTo ? ` Also written to ${path.relative(ctx.cwd, savedTo) || savedTo}.` : ""}`, "info");
 			}
 			if (!out.ok) return { content: [{ type: "text", text: `plan_doc ${params.action} failed: ${out.reason ?? out.log}\n\n${renderPlanText(out.doc)}` }], details: undefined };
 			return { content: [{ type: "text", text: `${out.log}\n\n${renderPlanText(out.doc)}` }], details: undefined };
@@ -1925,14 +2027,22 @@ export default function (pi: ExtensionAPI) {
 			const KEEP = PLAN_KEEP;
 			const PAUSE = PLAN_PAUSE;
 			const EXIT = PLAN_EXIT;
-			const outcome = await askWithOther(ctx, {
-				question: `📋 Plan ready — approve?\n\nFile:     ${file}\n\n${params.summary}`,
-				options: [APPROVE, KEEP, PAUSE, EXIT],
-				otherLabel: KEEP,
-				answerTitle: "✏️ What should change in the plan?",
-				answerPlaceholder: "e.g. use SQLite instead of JSON, drop step 3…",
-				backLabel: "back to Approve / Keep planning / Pause / Exit",
-			});
+			// #21: FILE mode gets the same 👀 review row the console dialog has — it opens the pinned
+			// markdown file in the /plan view overlay (read-only; the file is the human's document) and
+			// returns to this same list, so reading the whole plan never costs you the approval.
+			let outcome: AskOutcome;
+			for (;;) {
+				outcome = await askWithOther(ctx, {
+					question: `📋 Plan ready — approve?\n\nFile:     ${file}\n\n${params.summary}${file && fs.existsSync(file) ? " — 👀 opens the whole file here and returns to this list." : ""}`,
+					options: [APPROVE, KEEP, PAUSE, EXIT, PLAN_REVIEW],
+					otherLabel: KEEP,
+					answerTitle: "✏️ What should change in the plan?",
+					answerPlaceholder: "e.g. use SQLite instead of JSON, drop step 3…",
+					backLabel: "back to Approve / Keep planning / Pause / Exit",
+				});
+				if (!(outcome.kind === "option" && outcome.text === PLAN_REVIEW)) break;
+				await openPlanOverlay(ctx, planFileSource(file));
+			}
 			// Only the exact Approve row starts implementation — an unknown or partial match must never
 			// turn into code written on a plan the user did not approve (the old /approve/i regex matched
 			// any string containing "approve", including feedback typed at the box).

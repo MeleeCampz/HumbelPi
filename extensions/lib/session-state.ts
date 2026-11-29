@@ -69,12 +69,22 @@ export interface SessionState {
 	 * NEW plan started so a finished plan can never shadow the one being drafted. Human-facing only:
 	 * plan_doc, the implementation instruction, the live panel, the title/footer markers and every frame
 	 * read planDoc and never this. Kept while planning mode is OFF and across /plan exit and reload —
-	 * that is exactly when you want to read it. One slot, not a history: /plan view last, /plan export last.
+	 * that is exactly when you want to read it. planDocPrevious is always planDocHistory[0].
 	 */
 	planDocPrevious?: PlanDoc | null;
+	/**
+	 * #23: a SHORT HISTORY of retired console plans, newest first. planDocPrevious is kept as the newest
+	 * entry for backward compatibility, and every retired plan is also written to `.pi/plans/<date>-<slug>.md`
+	 * on disk. Read back with `/plan view last [n]` / `/plan export last [n]`. Each entry is coerced on
+	 * read through normalizePlanDoc, and the list is capped so a session's state file cannot grow forever.
+	 */
+	planDocHistory?: PlanDoc[];
 }
 
-export const DEFAULT_SESSION_STATE: SessionState = { planMode: false, planFile: null, unattendedMode: false, planPaused: false, planStyle: "file", planDoc: null, planExecuting: false, planDocPrevious: null };
+export const DEFAULT_SESSION_STATE: SessionState = { planMode: false, planFile: null, unattendedMode: false, planPaused: false, planStyle: "file", planDoc: null, planExecuting: false, planDocPrevious: null, planDocHistory: [] };
+
+/** #23: how many retired plans stay in session state (the disk archive keeps every one). */
+export const MAX_PLAN_HISTORY = 10;
 
 /**
  * Yolo default (#14): ON when we detect a sandbox — the container IS the isolation
@@ -130,6 +140,13 @@ export function loadSessionState(sessionId: string): SessionState {
 		// #22: same rule for the retired plan. It is allowed to exist while planMode is OFF (that is the
 		// point — you read it after the fact), and it never counts as "a plan is bound" for the rules below.
 		merged.planDocPrevious = merged.planDocPrevious ? normalizePlanDoc(merged.planDocPrevious) : null;
+		// #23: the history is coerced entry by entry and capped, newest first. A legacy file that only
+		// carries planDocPrevious (the one-slot format) seeds the history with it.
+		const history = Array.isArray(merged.planDocHistory) ? merged.planDocHistory : [];
+		const hist = history.map((d) => normalizePlanDoc(d)).filter((d): d is PlanDoc => !!d);
+		const prev = merged.planDocPrevious;
+		if (prev && hist.length === 0) hist.unshift(prev);
+		merged.planDocHistory = hist.slice(0, MAX_PLAN_HISTORY);
 		if (merged.planStyle !== "tui") merged.planStyle = "file";
 		// Executing is a console-mode fact: file mode never had a live checklist, and an executing
 		// flag with no document is tracking nothing — read it as off rather than as a broken plan.

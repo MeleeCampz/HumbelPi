@@ -46,7 +46,10 @@ import {
   planTransition,
   planningResumeText,
   planningRulesText,
+  pushRetiredPlan,
 } from "./lib/plan-state";
+// #23: retired plans are also written into the project as markdown (shared with guards.ts).
+import { archivePlanToDisk } from "./lib/plan-archive";
 
 type Marker = " " | "~" | "x";
 interface Entry { num: number; marker: Marker; text: string; }
@@ -417,7 +420,7 @@ export default function (pi: ExtensionAPI) {
               });
               s.planDoc = bound.doc;
               if (bound.retired) {
-                s.planDocPrevious = bound.retired;
+                pushRetiredPlan(s, bound.retired);
                 retiredBacklog.doc = bound.retired;
               }
               s.planFile = null; // no pin: console mode blocks EVERY write on purpose
@@ -435,7 +438,7 @@ export default function (pi: ExtensionAPI) {
           // #22: the retirement fact goes where it cannot be swallowed — the transcript message the model
           // is about to act on (see the longer note in guards.ts for why a status line is not reliable here).
           retiredBacklogNote = retiredBacklog.doc
-            ? ` 🗂 The plan previously planned in this console ("${retiredBacklog.doc.title || "untitled"}") has been RETIRED so this one starts fresh — it is archived, not this plan: /plan view last reads it, /plan export last saves it.`
+            ? ` 🗂 The plan previously planned in this console ("${retiredBacklog.doc.title || "untitled"}") has been RETIRED so this one starts fresh — it is archived, not this plan: /plan view last reads it, /plan export last saves it.${archivePlanToDisk(ctx.cwd, retiredBacklog.doc) ? ` A permanent copy is under .pi/plans/.` : ""}`
             : "";
           // #11: belt-and-braces after flipping planning mode ON — re-read and warn
           // loudly if it didn't land (mirror of verifyPlanModeOff in guards.ts).
