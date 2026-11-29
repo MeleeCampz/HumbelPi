@@ -363,9 +363,9 @@ function Write-Config() {
     # the detection result across streams so only the first startup probes the desktop.
     $captureCmd = Join-Path $ScriptDir "capture-screen.ps1"
     for ($i = 1; $i -le 4; $i++) {
-        $yaml += "  # screen-$i: monitor $i (detected at runtime: gdigrab offset_x/offset_y/video_size)`r`n"
-        $yaml += "  screen-$i:`r`n"
-        $psLine = "exec:`"powershell`" -NoProfile -File `"`$($captureCmd)`"` -Monitor $i -Cache `"`$($StateDir)\screen-layout.json`"` #video=mjpeg"
+        $yaml += "  # screen-" + $i + ": monitor " + $i + " (detected at runtime: gdigrab offset_x/offset_y/video_size)`r`n"
+        $yaml += "  screen-" + $i + ":`r`n"
+        $psLine = "exec:`"powershell`" -NoProfile -File `"$captureCmd`" -Monitor " + $i + " -Cache `"$StateDir\screen-layout.json`" #video=mjpeg"
         $yaml += "    - " + (& $qy $psLine) + "`r`n"
     }
     $yaml += "`r`n"
