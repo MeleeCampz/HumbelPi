@@ -14,6 +14,11 @@ camshot
 The first line it prints is the path. **Then read that path with the `read` tool** — that is what a vision model
 actually sees. Grabbing without reading is the same as not grabbing.
 
+There is a second tool, **`screen`**, for the Windows desktop (all monitors, one stitched frame). Use it when
+what is on the screen has to be a fact — an error dialog, a layout, what a window says — and describe only what
+the screenshot shows. It shares the camera's cooldown: one look budget between the two tools. A screenshot can
+contain secrets; say what the task needs and do not copy passwords or private text into the transcript.
+
 `camshot` works from **any** folder on the host, so a project with no camera code in it can look at him.
 **In a sandbox, use the `cam` tool instead** (or `/cam grab`): the tool returns the frame as an image block, so
 you see it in the same turn, and it is the path that works without `typebox` on disk — the CLI needs pi's own
@@ -32,7 +37,8 @@ camhost -Cmd Status            # the Windows host service, from any shell
 ```
 
 A skipped grab exits **0** and says `SKIPPED - a frame was taken Ns ago`. That is not a failure and it is not a
-reason to retry. The previous frame is still on disk and still readable.
+reason to retry. The previous frame is still on disk and still readable. `camshot --src=screen` grabs the
+desktop through the same path.
 
 ## Hard rules
 

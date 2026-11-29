@@ -16,7 +16,7 @@
  * point of the package: a directory with no camera code in it can look at him. Settings resolve
  * ~/.pi/agent/cam.json -> <cwd>/.pi/cam.json -> CAM_* env, exactly as /cam resolves them.
  *
- * The cooldown is enforced in extensions/cam.js (takeFrame) rather than left to judgement, because the
+ * The cooldown is enforced in extensions/cam.mjs (takeFrame) rather than left to judgement, because the
  * failure mode of an agent that can look is an agent that looks constantly: a grab loop already ate one
  * session (docs/cam.md). One frame per thing worth looking at. A skip exits 0 and says so; it is not an
  * error, and --force is not the answer to a skip.
@@ -29,11 +29,11 @@
 
 let loadConfig, takeFrame;
 try {
-  ({ loadConfig, takeFrame } = await import("../extensions/cam.js"));
+  ({ loadConfig, takeFrame } = await import("../extensions/cam.mjs"));
 } catch (e) {
   if (String(e?.code ?? "").includes("MODULE_NOT_FOUND") && /typebox/.test(String(e?.message))) {
     console.error(
-      "camshot: extensions/cam.js needs `typebox` resolvable from this copy of the package, and it is not.\n" +
+      "camshot: extensions/cam.mjs needs `typebox` resolvable from this copy of the package, and it is not.\n" +
         "  On a host clone: run tools/mklink.bat once (it links pi's own packages into node_modules).\n" +
         "  Inside a pi sandbox: use the `cam` tool or /cam grab - pi supplies typebox to extensions it loads,\n" +
         "  but not to a bare `node bin/...`.",

@@ -19,11 +19,11 @@
 
 let probeHosts, listStreams, grab, loadConfig, dirOf;
 try {
-  ({ probeHosts, listStreams, grab, loadConfig, dirOf } = await import("../extensions/cam.js"));
+  ({ probeHosts, listStreams, grab, loadConfig, dirOf } = await import("../extensions/cam.mjs"));
 } catch (e) {
   if (String(e?.code ?? "").includes("MODULE_NOT_FOUND") && /typebox/.test(String(e?.message))) {
     console.error(
-      "camprobe: extensions/cam.js needs `typebox` resolvable from this copy of the package, and it is not.\n" +
+      "camprobe: extensions/cam.mjs needs `typebox` resolvable from this copy of the package, and it is not.\n" +
         "  On a host clone: run tools/mklink.bat once (it links pi's own packages into node_modules).\n" +
         "  Inside a pi sandbox: use the `cam` tool or /cam probe - pi supplies typebox to extensions it loads,\n" +
         "  but not to a bare `node bin/...`.",

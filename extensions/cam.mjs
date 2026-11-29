@@ -67,6 +67,7 @@ for (const k of ["NO_PROXY", "no_proxy"]) {
 const DEFAULTS = {
   hosts: ["http://host.docker.internal:1984", "http://127.0.0.1:1984", "http://localhost:1984"],
   stream: "cam",
+  screen_stream: "screen", // the desktop stream the host helper writes into the go2rtc config (exec + gdigrab)
   dir: "", // empty = the machine-level frames dir. A project may name one of its own (see dirOf).
   w: 0,
   h: 0,
@@ -365,10 +366,15 @@ async function grab(ctx, cfg, stream, opts = {}) {
     const buf = res.buffer;
     if (buf.length < 120) throw new Error(`suspiciously small frame (${buf.length} bytes)`);
     const dir = snapDir(ctx, cfg);
-    const name = snapshotName(stream ?? cfg.stream);
+    const streamName = stream ?? cfg.stream;
+    const name = snapshotName(streamName);
     const path = join(dir, name);
     writeFileSync(path, buf);
-    writeFileSync(join(dir, "latest.jpg"), buf);
+    // latest.jpg is the DEFAULT stream's twin - the name every doc and the old CLI use. Any other stream gets
+    // its own latest-<stream>.jpg, so a screenshot cannot silently overwrite the camera's latest frame (or
+    // the other way round).
+    const twin = streamName === cfg.stream ? "latest.jpg" : `latest-${streamName}.jpg`;
+    writeFileSync(join(dir, twin), buf);
     return { path, bytes: buf.length, host: hit.host, query: q.toString() };
   } catch (e) {
     // Only add the codec hint when the failure is actually a codec/stream shape. Appending it to a 401 sent
@@ -468,8 +474,9 @@ export default function (pi) {
           "grab [stream] [opts]  one JPEG into " + dirOf(ctx, cfg) + " (w= h= rotate= cache=)",
           "latest [n]            snapshots already on disk",
           "watch on|off|status   one frame per exchange he started (armed by a typed message, fired at agent_settled)",
-          "set k=v               stream dir w h rotate cache hosts user pass watch_min",
+          "set k=v               stream screen_stream dir w h rotate cache hosts user pass watch_min",
           `tool                    cam(src w h rotate cache force) - one live frame returned as an image`,
+          `tool                    screen(w rotate cache force) - one screenshot of the Windows desktop as an image`,
           `config (project)      ${configFile(ctx)}`,
           `config (machine)      ${globalConfigFile()}`,   // <  project <  CAM_* env; see docs/cam.md
           `state home            ${stateHome()} (frames, go2rtc.yaml) - CAM_STATE_DIR moves it`,
@@ -625,6 +632,66 @@ export default function (pi) {
       return {
         content: [
           { type: "text", text: `frame ${got.path} (${got.bytes} bytes) from ${got.host}` },
+          { type: "image", data: b64, mimeType: "image/jpeg" },
+        ],
+        details: { ok: true, skipped: false, path: got.path, bytes: got.bytes, host: got.host },
+      };
+    },
+  });
+
+  // The screen TOOL: the same frame machinery, pointed at the desktop stream the host helper writes into the
+  // go2rtc config (exec + gdigrab = ffmpeg's Windows desktop capture; the whole virtual desktop, every monitor
+  // stitched, scaled to 2560 wide). Two facts about that stream shape what this can do:
+  //   - go2rtc refuses exec: producers added through its API (PUT /api/streams -> 400 "source from insecure
+  //     producer"), so the stream can ONLY come from the config file. A host installed before this feature
+  //     needs one `camhost -Cmd Install`; the failure message below says so instead of "no frame".
+  //   - the producer is a snapshot feed at 1 fps and exits when nothing consumes it: idle costs nothing, and
+  //     the first grab after idle costs ~2 s while ffmpeg starts. The cooldown is the same .snap.lock, so
+  //     cam and screen share one look budget - two implementations of "how often may I look" is how the loop
+  //     the cooldown exists for comes back.
+  //
+  // promptGuidelines are appended flat to <rules> with no tool name on them, so every bullet names `screen`.
+  pi.registerTool({
+    name: "screen",
+    label: "Screen",
+    description: "Grab ONE screenshot of the Windows desktop and return it as an image.",
+    promptSnippet: "Take one screenshot of the host's Windows desktop",
+    promptGuidelines: [
+      "Use screen when what is on the Windows desktop has to be a fact rather than an assumption (a window, an error, a layout); describe only what the screenshot shows.",
+      "Use screen at most once per thing worth looking at; a skipped grab (cooldown) is not an error and is not a reason to retry.",
+      "A screen grab can contain private text and credentials - report what the task needs and do not copy secrets or personal content into the transcript.",
+    ],
+    parameters: Type.Object({
+      w: Type.Optional(Type.Number({ description: "width the host scales the virtual desktop to (default: the stream's own 2560)" })),
+      rotate: Type.Optional(Type.Number({ description: "degrees, 0/90/180/270" })),
+      cache: Type.Optional(Type.String({ description: 'go2rtc cache window, e.g. "10s" - how stale the screenshot may be' })),
+      force: Type.Optional(Type.Boolean({ description: "ignore the cooldown. A skip is not an error - reaching for this is the behaviour the cooldown exists to stop." })),
+    }),
+    executionMode: "sequential", // same reason as cam: two looks in one round must not both pass the cooldown check
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const cfg = loadConfig(ctx);
+      const got = await takeFrame(ctx, cfg, { ...(params ?? {}), src: cfg.screen_stream || "screen" });
+      if (!got) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "screen: no screenshot. Run /cam probe; a host installed before the screen stream existed needs `camhost -Cmd Install` once. Name the failure instead of retrying.",
+            },
+          ],
+          details: { ok: false, skipped: false, path: "", bytes: 0, host: "" },
+        };
+      }
+      if (got.skipped) {
+        return {
+          content: [{ type: "text", text: `SKIPPED: a frame was taken ${got.since}s ago (${got.path} is still on disk). Not an error.` }],
+          details: { ok: true, skipped: true, path: got.path, bytes: 0, host: "" },
+        };
+      }
+      const b64 = readFileSync(got.path).toString("base64");
+      return {
+        content: [
+          { type: "text", text: `screenshot ${got.path} (${got.bytes} bytes) from ${got.host}` },
           { type: "image", data: b64, mimeType: "image/jpeg" },
         ],
         details: { ok: true, skipped: false, path: got.path, bytes: got.bytes, host: got.host },

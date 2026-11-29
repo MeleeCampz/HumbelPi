@@ -357,6 +357,20 @@ function Write-Config() {
     $yaml += "    - " + (& $qy $src) + "   # bare percent-encoded name, no quotes: go2rtc adds the -i quotes and turns video_size/framerate into CLI flags`r`n"
     $yaml += "    # the #video=mjpeg on that line is the consumer that puts MJPEG in the stream - frame.jpeg needs it`r`n"
     $yaml += "`r`n"
+    # Desktop screenshots, as a second stream. ffmpeg's gdigrab walks the WHOLE virtual desktop (every
+    # monitor stitched), scaled down so a frame is ~150 kB instead of several MB. This is an exec: producer,
+    # and go2rtc refuses exec: producers added through its API - PUT /api/streams answers
+    #   400 streams: source from insecure producer
+    # (a remote API must not be able to start arbitrary processes). So it can only live here, in the config
+    # file this script owns - which is also why a host installed before this stream existed needs one more
+    # `-Cmd Install` before the screen tool works. framerate 1 is a snapshot feed, not a video: the producer
+    # stops when nothing is consuming it, so idle costs nothing, and the first grab costs ~2 s while ffmpeg
+    # starts. #video=mjpeg is what makes /api/frame.jpeg able to cut a JPEG out of it.
+    $screenCmd = "exec:`"$ff`" -hide_banner -loglevel error -f gdigrab -framerate 1 -i desktop -vf scale=2560:-2 -f mjpeg -q:v 5 - #video=mjpeg"
+    $yaml += "  # screenshots of the desktop: the `screen` stream (all monitors, scaled). Read-only consumer: the screen tool`r`n"
+    $yaml += "  screen:`r`n"
+    $yaml += "    - " + (& $qy $screenCmd) + "`r`n"
+    $yaml += "`r`n"
     $yaml += "# rtsp stays on loopback: media is served over HTTP on the api port.`r`n"
     $yaml += "rtsp:`r`n"
     $yaml += "  listen: `"127.0.0.1:8554`"`r`n"
@@ -731,6 +745,15 @@ function Show-Doctor() {
     Write-Line "ffmpeg version    : $($v.ffmpeg)"
     Write-Line "libavformat       : $($v.libavformat)   (go2rtc requires >= 59.16, its own gate)"
     if ($v.why) { Write-Line "note            : $($v.why)" }
+    # Desktop capture is a separate capability from "ffmpeg exists": gdigrab is what the screen stream uses,
+    # and a build can pass the version gate and still lack it. Checked the same way - out loud, with the fix.
+    $devs = Invoke-Native $ff @("-hide_banner","-devices")
+    if ($devs -match "gdigrab") {
+        Write-Line "desktop capture   : gdigrab present (the screen stream's source)"
+    } else {
+        Write-Line "desktop capture   : NO gdigrab in this build - the screen stream cannot produce frames."
+        Write-Line "                    Use a Windows build of ffmpeg (Gyan/BtbN); this is separate from the version gate."
+    }
     if ($v.ok) {
         Write-Line "VERDICT: go2rtc will accept this ffmpeg."
         return $v

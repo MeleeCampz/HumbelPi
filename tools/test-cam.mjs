@@ -12,7 +12,7 @@
  *
  * Three hard lessons are already paid for in here:
  *
- * 1. Paths are compared SEPARATOR-AGNOSTICALLY. cam.js reports the path the host actually uses, which on
+ * 1. Paths are compared SEPARATOR-AGNOSTICALLY. cam.mjs reports the path the host actually uses, which on
  *    Windows is backslashes. Raw string comparison meant the same code passed 12/12 in the sandbox and failed
  *    11/12 on Windows - a fault in the test, not in the tool.
  * 2. Nothing in here reads or writes the REAL ~/.pi/agent/cam.json or the real frames dir. CAM_STATE_DIR points
@@ -27,7 +27,7 @@ import { createServer } from "node:http";
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import camExtension, { listStreams, loadConfig } from "../extensions/cam.js";
+import camExtension, { listStreams, loadConfig } from "../extensions/cam.mjs";
 
 // One throwaway world for the whole run: state home and project both under a temp dir.
 const TMP = mkdtempSync(join(tmpdir(), "camtest-"));
@@ -60,6 +60,9 @@ const authSeen = [];
 let gate = false;
 let gateUser = "";
 let gatePass = "";
+// The screen stream answers with different bytes than the camera, so "a screenshot must not overwrite the
+// camera's latest.jpg" is provable rather than asserted about identical files.
+const JPEG_SCREEN = Buffer.concat([JPEG, Buffer.alloc(512, 0x41)]);
 const basic = (u, p) => "Basic " + Buffer.from(`${u}:${p}`, "utf8").toString("base64");
 const stub = createServer((req, res) => {
   seen.push(req.url);
@@ -78,12 +81,16 @@ const stub = createServer((req, res) => {
         producers: [{ url: "ffmpeg:device?video=HD%20Pro%20Webcam%20C920&video_size=1280x720&framerate=30#video=mjpeg" }],
         consumers: [],
       },
+      screen: {
+        producers: [{ url: "exec:ffmpeg -f gdigrab -i desktop -vf scale=2560:-2 -f mjpeg - #video=mjpeg" }],
+        consumers: [],
+      },
       dead: { producers: [], consumers: [] },
     }));
   }
   if (req.url.startsWith("/api/frame.jpeg")) {
     res.writeHead(200, { "content-type": "image/jpeg" });
-    return res.end(JPEG);
+    return res.end(req.url.includes("src=screen") ? JPEG_SCREEN : JPEG);
   }
   if (req.url.startsWith("/api")) {
     res.writeHead(200, { "content-type": "application/json" });
@@ -324,8 +331,12 @@ ok(r.lines.some((l) => l.includes("globaluser")), "the machine cam.json is a cre
 // a file that quietly beat it is how "I set CAM_PASS and it still 401s" happens.
 process.env.CAM_USER = "envwins";
 process.env.CAM_PASS = "envwins-pw";
+// The gate has to expect the ENV pair. Otherwise the probe 401s and the assertion would pass on the error
+// text alone - proving the message names the source, not that the env pair actually won.
+gateUser = "envwins";
+gatePass = "envwins-pw";
 r = await run("probe", { ...ctx, cwd: preRepo });
-ok(r.lines.some((l) => l.includes("envwins") && l.includes("CAM_USER/CAM_PASS")), "CAM_USER/CAM_PASS beats both cam.json files", joined(r));
+ok(r.lines.some((l) => l.includes("up via")) && r.lines.some((l) => l.includes("envwins") && l.includes("CAM_USER/CAM_PASS")), "CAM_USER/CAM_PASS beats both cam.json files (200 with the env pair)", joined(r));
 process.env.CAM_USER = "";
 process.env.CAM_PASS = "";
 await run("set rotate=45", { ...ctx, cwd: preRepo });
@@ -378,6 +389,27 @@ process.env.CAM_URL = "http://127.0.0.1:1";
 const dead = await tool.execute("call-4", { force: true }, undefined, undefined, toolCtx);
 ok(dead.details.ok === false && dead.content[0].text.includes("/cam probe"), "no frame comes back as a named failure, not a silent one", dead.content[0].text);
 process.env.CAM_URL = `http://127.0.0.1:${port}`;
+
+// --- the screen tool -----------------------------------------------------------------------
+// Same machinery, different stream. What has to be true: it is registered, its guidelines name it (they are
+// appended flat to <rules>), it shares the ONE look budget with cam, and a screenshot writes its own
+// latest-screen.jpg twin instead of clobbering the camera's latest.jpg.
+ok(tools.has("screen"), "the screen tool is registered", [...tools.keys()].join(","));
+const screenTool = tools.get("screen");
+ok(screenTool && screenTool.promptGuidelines && screenTool.promptGuidelines.every((g) => /\bscreen\b/.test(g)), "every promptGuidelines bullet names screen", JSON.stringify(screenTool?.promptGuidelines ?? []));
+
+const scrSkip = await screenTool.execute("scr-1", {}, undefined, undefined, toolCtx);
+ok(scrSkip.content[0].text.startsWith("SKIPPED"), "cam and screen share one look budget (the cam grab a moment ago blocks the screenshot)", scrSkip.content[0].text);
+
+const scr = await screenTool.execute("scr-2", { force: true }, undefined, undefined, toolCtx);
+const scrImg = (scr.content ?? []).find((c) => c.type === "image");
+ok(!!scrImg && scrImg.mimeType === "image/jpeg", "the screen tool returns an image block", JSON.stringify((scr.content ?? []).map((c) => c.type)));
+ok(scr.details.path.includes("screen_"), "the screenshot is named screen_<ts>.jpg", scr.details.path);
+const toolFrames = readdirSync(join(toolRepo, "downloads", "CAM"));
+ok(toolFrames.includes("latest-screen.jpg"), "a latest-screen.jpg twin was written", toolFrames.join(","));
+const latestLen = readFileSync(join(toolRepo, "downloads", "CAM", "latest.jpg")).length;
+ok(latestLen === onDisk.length, "the screenshot did not overwrite the camera's latest.jpg", `${latestLen} vs ${onDisk.length}`);
+ok(scr.details.bytes > onDisk.length, "the screen bytes are the screen stream's bytes, not the camera's", `${scr.details.bytes} vs ${onDisk.length}`);
 
 function existsInStateHome(p) {
   return norm(p).includes(norm(join(STATE, "cam", "frames")));

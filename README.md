@@ -447,11 +447,15 @@ no post-enter confirmation: the text is sent exactly as typed.
 One webcam, one go2rtc service on the Windows host, every project sharing it. The binary, the service config,
 its logs and the snapshots all live in `~/.pi/agent/cam/` (`CAM_STATE_DIR` moves it) — **outside any repo**, so
 no project's `git status` ever shows camera noise. The manual is [docs/cam.md](docs/cam.md); the traps are
-written as comments in `extensions/cam.js`, in the function that would otherwise walk back into them.
+written as comments in `extensions/cam.mjs`, in the function that would otherwise walk back into them.
 
 - **`cam` (tool)** — the agent-side path: one live frame returned **as an image block**, so it can state what it
   actually sees instead of assuming. Parameters `src w h rotate cache force`; a skipped grab (cooldown) is not an
   error and gets no image.
+- **`screen` (tool)** — one screenshot of the Windows desktop (all monitors, via ffmpeg's gdigrab on the same
+  go2rtc service), returned the same way. Shares the camera's cooldown: one look budget, whichever surface you
+  look through. The `screen:` stream is config-only, so a host installed before this feature needs one
+  `camhost -Cmd Install`. Params `w rotate cache force`.
 - **`camshot` / `camprobe` (`bin/`)** — the bash-side path, and the one that makes the feature global: it works
   from **any** folder (`bin/` is on PATH inside every sandbox because this repo is mounted read-only there),
   prints the frame path, and the agent then `read`s it. `/cam` is a slash command *you* type, so it was never
@@ -469,7 +473,7 @@ written as comments in `extensions/cam.js`, in the function that would otherwise
 - Behaviour skill: `skills/webcam-look/` — grab, look, state only what is in the frame, one frame per thing
   worth looking at.
 
-Test: `node tools/test-cam.mjs` — 49 checks against a stub that gates non-loopback callers the way go2rtc does.
+Test: `node tools/test-cam.mjs` — 58 checks against a stub that gates non-loopback callers the way go2rtc does.
 
 ## What's inside
 
