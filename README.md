@@ -101,13 +101,19 @@ sbxpi
    re-provisioning. **Per-model `baseUrl` overrides are rewritten too** — one
    provider spanning two server ports (`SingleGPU` :8890, `DualGPU` :8889) only
    works in the VM if each model's own URL is rewritten, not just the provider's.
-   The default is chosen by **probing from inside the VM** and taking the first
-   provider that answers (preference: `unsloth-studio`, then any provider named
-   `strata*`, then file order) — a provider that is configured but not running
-   used to become the default, and every message then failed. Sandboxes
-   deliberately don't import user-level `~/.pi` config, so this step exists —
-   and it means the sandbox holds a **snapshot**: edit the host `models.json`,
-   then re-run `sbxpi` (it re-provisions) or the sandbox keeps the old providers.
+   The default is chosen by **parallel probing from inside the VM** (all
+   candidates probed concurrently, reducing wait when a provider is off) and
+   taking the first that answers (preference: `unsloth-studio`, then any provider
+   named `strata*`, then file order) — a provider that is configured but not running
+   used to become the default, and every message then failed.
+   **Built-in providers (OpenRouter, Anthropic, OpenAI, Groq, ...) are also
+   synced** — `~/.pi/agent/auth.json` (API keys) and
+   `~/.pi/agent/models-store.json` (model catalog) are copied into the sandbox
+   as-is, so `/model` works identically on host and sandbox.
+   Sandboxes deliberately don't import user-level `~/.pi` config, so this step
+   exists — and it means the sandbox holds a **snapshot**: edit the host
+   `models.json`, then re-run `sbxpi` (it re-provisions) or the sandbox keeps
+   the old providers.
 4. Installs HumbelPi from the read-only mount — guards, backlog, `/away`, perf stats
    and friends run **inside** the VM, as a second layer on top of the real boundary.
 5. Drops you into pi's TUI, already on your model — and **continues your last

@@ -101,6 +101,11 @@ Do this once before your first `sbxpi`:
   `baseUrl` points off-host — checks that the host default survived the purge,
   and refreshes every sandbox to the host's selection. `--dry-run` shows the
   plan; it writes a `models.json.bak-<timestamp>` before changing anything.
+- **Built-in providers work in the sandbox too.** Since 2026-11-29, `sbxpi` also
+  copies `~/.pi/agent/auth.json` (API keys for built-in providers like OpenRouter)
+  and `~/.pi/agent/models-store.json` (their model catalog) into the sandbox. The
+  keys and model list you see when you `/model` on the host are the same ones
+  available inside the sandbox — no manual sync needed.
 - **Yolo by default:** sandboxes created by `sbxpi` carry `HUMBLE_PI_YOLO=1`
   (baked in via `sbx create --env`), and yolo defaults on whenever a sandbox is
   detected (`SANDBOX_NAME` / `/run/sandbox` cover older sandboxes too) — the microVM

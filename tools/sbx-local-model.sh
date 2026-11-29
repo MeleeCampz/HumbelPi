@@ -179,35 +179,47 @@ if [ -z "$CANDIDATES" ]; then echo "error: no locally hosted provider with a mod
 # the hop happens on the host side, so nothing needs to bind 0.0.0.0.
 probe_code() {
   local C
-  # "< /dev/null" is not decoration: sbx exec reads stdin, and inside a
-  # `while read` loop fed by a here-string that swallows every remaining
-  # candidate — the loop then tests one provider and reports "no provider
-  # answered". Same reason for the REASON fetch below.
-  C=$("$SBX" exec "$NAME" -- bash -c "curl -s -m 5 -o /dev/null -w '%{http_code}' '$1'" </dev/null 2>/dev/null || true)
+  C=$("$SBX" exec "$NAME" -- bash -c "curl -s -m 3 -o /dev/null -w '%{http_code}' '$1'" </dev/null 2>/dev/null || true)
   C=$(tr -dc '0-9' <<<"$C" | head -c 3)
   [ -n "$C" ] || C=000
   printf '%s' "$C"
 }
-DEFAULT_MODEL=""
+# Parallel probing: fire all candidates at once, then process in order.
+# Reduces wall-clock time when a provider is dead (3s timeout per candidate
+# instead of summing them sequentially). With N candidates the slowest path
+# is ~3s rather than N×3s. Uses a temp directory so background jobs do not
+# share stdout with the parent script, and stdin redirection per job is
+# handled naturally (each background process has its own stdin).
+TMPDIR=$(mktemp -d)
+idx=0
+pids=()
 while read -r CAND MODEL_URL; do
-  CODE=$(probe_code "$MODEL_URL/models")
+  (
+    CODE=$(probe_code "$MODEL_URL/models")
+    echo "$CODE $CAND $MODEL_URL" > "$TMPDIR/probe-$idx"
+  ) &
+  pids[$idx]=$!
+  idx=$((idx + 1))
+done <<< "$CANDIDATES"
+for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+DEFAULT_MODEL=""
+for i in $(seq 0 $((idx - 1))); do
+  read -r CODE CAND MODEL_URL < "$TMPDIR/probe-$i" || continue
   case "$CODE" in
-    2??|401|403|404) ALIVE=1 ;;
-    *) ALIVE=0 ;;
+    2??|401|403|404) ;;
+    *)
+      echo "[skip] $CAND ($MODEL_URL) — HTTP $CODE, not a live model server"
+      if [ "$CODE" = "500" ]; then
+        REASON=$("$SBX" exec "$NAME" -- bash -c "curl -s -m 3 '$MODEL_URL/models'" </dev/null 2>/dev/null | tr -d '\r\n' | head -c 120)
+        [ -n "$REASON" ] && echo "       gateway said: $REASON"
+      fi
+      continue ;;
   esac
-  if [ "$ALIVE" = 0 ]; then
-    echo "[skip] $CAND ($MODEL_URL) — HTTP $CODE, not a live model server"
-    if [ "$CODE" = "500" ]; then
-      # Surface the gateway's own words: it says which host port it tried.
-      REASON=$("$SBX" exec "$NAME" -- bash -c "curl -s -m 5 '$MODEL_URL/models'" </dev/null 2>/dev/null | tr -d '\r\n' | head -c 120)
-      [ -n "$REASON" ] && echo "       gateway said: $REASON"
-    fi
-    continue
-  fi
   DEFAULT_MODEL="$CAND"
   echo "[ok] $CAND answered from inside the VM (HTTP $CODE) — default model"
   break
-done <<< "$CANDIDATES"
+done
+rm -rf "$TMPDIR"
 if [ -z "$DEFAULT_MODEL" ]; then
   DEFAULT_MODEL=$(head -1 <<< "$CANDIDATES" | cut -d" " -f1)
   echo "[warn] no local provider answered — setting $DEFAULT_MODEL anyway, start the engine or switch with /model"

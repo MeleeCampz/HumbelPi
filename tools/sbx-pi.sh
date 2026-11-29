@@ -100,6 +100,27 @@ fi
 
 bash "$DIR/sbx-local-model.sh" "$NAME"
 
+# --- built-in provider config for the container ------------------------------
+# pi ships built-in providers (openrouter, anthropic, openai, groq, etc.) whose
+# API keys live in ~/.pi/agent/auth.json and whose model catalogs live in
+# ~/.pi/agent/models-store.json. The sandbox's environment is frozen at sbx
+# create time, so env-var-only keys (OPENROUTER_API_KEY) never arrive inside the
+# VM unless written as auth.json — and models-store.json defines the routes,
+# costs and capabilities for every model the user can /model to. Both files are
+# copied as-is (no hostname rewriting; remote URLs work from the sandbox).
+AGENT_HOME="${USERPROFILE:+$USERPROFILE/.pi/agent}"
+[ -d "${AGENT_HOME:-/nonexistent}" ] || AGENT_HOME="$HOME/.pi/agent"
+for CFG in auth.json models-store.json; do
+  SRC="$AGENT_HOME/$CFG"
+  [ -f "$SRC" ] || { echo "[skip] $SRC not found on host — built-in providers ($CFG) not synced"; continue; }
+  # Base64-encode to avoid quoting issues with the JSON content in the sbx exec command
+  B64=$(base64 -w0 < "$SRC" 2>/dev/null || base64 < "$SRC" 2>/dev/null || python3 -c "import base64,sys; print(base64.b64encode(open(sys.argv[1],'rb').read()).decode())" "$SRC" 2>/dev/null)
+  if [ -z "$B64" ]; then echo "[warn] could not base64-encode $SRC — skipping $CFG"; continue; fi
+  if "$SBX" exec "$NAME" -- bash -c "mkdir -p \"\$HOME/.pi/agent\" && printf '%s' '$B64' | base64 -d > \"\$HOME/.pi/agent/$CFG\" && chmod 600 \"\$HOME/.pi/agent/$CFG\"" >/dev/null 2>&1; then
+    echo "[ok] $CFG synced to $NAME"
+  fi
+done
+
 # Deny the kit's baked-in Anthropic hosts (deny outranks the kit's read-only
 # allows; npmjs.org stays allowed for pi's package installs). Idempotent.
 # (Capture-then-grep: under pipefail, `cmd | grep -q` can fail via SIGPIPE
