@@ -10,8 +10,8 @@
 #   exec: "C:\ffmpeg\bin\ffmpeg.exe"
 # fails with  yaml: line N: found unknown escape character  — and go2rtc then serves with ZERO streams
 # (it logs a WRN and carries on). That is why every value below that can hold a backslash or a quote is written
-# in YAML SINGLE quotes. If you hand-edit this file, keep that rule. `-Cmd Check` runs `go2rtc -check` on the
-# live file rather than trusting it.
+# in YAML SINGLE quotes. If you hand-edit this file, keep that rule. `-Cmd Status` reads /api/config back
+# to prove the service parsed a streams: block rather than trusting the write.
 
 api:
   listen: "0.0.0.0:1984"      # 0.0.0.0 so the WSL/Hyper-V adapter and every sandbox can reach it

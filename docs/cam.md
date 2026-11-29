@@ -120,8 +120,8 @@ launch (mode 600, key names echoed, never the values). No manual step; verified 
 
 1. `exec: "C:\FFMPEG\bin\ffmpeg.exe"` — YAML double quotes treat `\` as an escape: `yaml: line 13: found
    unknown escape character`, and go2rtc then serves **zero streams** while logging a WRN. Every path in the
-   YAML is single-quoted, and `-Cmd Install`/`-Cmd Check` re-reads the live file with `go2rtc -check` instead
-   of trusting it.
+   YAML is single-quoted, and `-Cmd Status` reads `/api/config` back to prove the service parsed a `streams:`
+   block rather than trusting the write.
 2. go2rtc gates its ffmpeg binary: `libavformat >= 59.16` or every producer is refused with
    `ffmpeg: unsupported version` and the consumer answers `unsupported scheme`. Check with `-Cmd Doctor`.
 3. `/api/streams` answers `{name: {producers:[{url}], consumers:[{url}]}}`, not a flat codec list — the old
@@ -176,9 +176,11 @@ home at a throwaway directory for the run. It used to delete the live config it 
 ## Host service
 
 ```powershell
-camhost -Cmd Install -Device "HD Pro Webcam C920" -Resolution 1280x720 -Framerate 30 -Restart   # idempotent; writes the generated password back into ~/.pi/agent/cam.json
-camhost -Cmd Start -Background        # detached: Start-Process, no console to die with
-camhost -Cmd Status | Stop | Restart | Doctor | Devices | Check | Logs | Uninstall
+camhost -Cmd Install -Device "HD Pro Webcam C920" -Resolution 1280x720 -Framerate 30   # idempotent; carries the password forward
+camhost -Cmd Start -Background      # detached: Start-Process, no console to die with. Starts at logon by itself (Autostart)
+camhost -Cmd Status                 # both streams + a snapshot test + the LAN 401/200 auth rows
+camhost -Cmd Stop                   # go2rtc has no Restart: it is Stop, then Start
+camhost -Cmd Devices | Probe | Doctor | Autostart | Autostop
 ```
 
 `-StateDir` moves the state home (default `~/.pi/agent/cam`), `-RepoDir` points at a **legacy** repo's

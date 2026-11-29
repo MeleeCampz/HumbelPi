@@ -467,7 +467,7 @@ written as comments in `extensions/cam.mjs`, in the function that would otherwis
 - Config order: built-in defaults → `~/.pi/agent/cam.json` (the machine's camera) → `<project>/.pi/cam.json`
   (this project's) → `CAM_*` env. Credentials have their own order ending in the service's own YAML
   (`~/.pi/agent/cam/go2rtc.yaml`), and a password *derived* from a source is never copied into a project config.
-- The host service is installed and run **outside any repo**: `camhost -Cmd Install|Start|Status|Restart|Doctor|Devices|Check|Logs|Uninstall`
+- The host service is installed and run **outside any repo**: `camhost -Cmd Install|Start|Stop|Status|Devices|Probe|Doctor|Autostart|Autostop`
   (`bin/camhost.ps1` / `.cmd` / `camhost` → `tools/cam-host.ps1`). `-RepoDir <path>` migrates an older
   repo-based install, moving the binary, config, credentials and frames into the state home.
 - Behaviour skill: `skills/webcam-look/` — grab, look, state only what is in the frame, one frame per thing
@@ -543,7 +543,7 @@ tools/
                      stamps the chat-template thinking shape, re-points every sandbox at the
                      host's selection — run it on the host
   cam-host.ps1       the camera host installer/controller — writes ~/.pi/agent/cam/, owns the Windows
-                     service (Start/Stop/Restart/Status/Doctor/Devices/Check), migrates a legacy
+                     service (Install/Start/Stop/Status/Devices/Probe/Doctor/Autostart/Autostop), migrates a legacy
                      repo-based install with -RepoDir. Run on the Windows host, never in a container
   test-cam.mjs       /cam + cam tool contract test against a gated stub service — 49 checks, no camera,
                      no host service, no pi, and nothing it reads or writes touches a real config
