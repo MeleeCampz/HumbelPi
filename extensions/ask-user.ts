@@ -17,8 +17,16 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { askWithOther, BACK_LITERAL, CANCEL_LITERAL } from "./lib/ask-flow";
+import type { AskInterlude } from "./lib/ask-loop";
+import { planSeam } from "./lib/plan-seam";
 
 const OTHER = "Other — I'll type my own answer";
+
+// #47: "the popup stole my keyboard, so I could not read the plan before answering". This row opens the
+// plan (read-only — an edit made from inside a question would never reach the model) and comes straight
+// back to the same question, draft and all. It is an interlude, not an answer: picking it never resolves
+// the tool call, so a stray Enter on it cannot silently choose something.
+const PLAN_ROW = "📋 Read the current plan (this question stays open)";
 
 // Per-session state (schema owner: guards.ts) — duplicated per the backlog.ts pattern.
 // #4: unattended mode is per session (own file keyed by session id), so questions are
@@ -41,6 +49,8 @@ export default function (pi: ExtensionAPI) {
 			"Present the user with a decision: a short question plus 2-5 concrete options. " +
 			"The user picks one option or types a custom answer. Returns their choice verbatim. " +
 			"In the free-text box Esc goes back to the options (what they typed is kept) and Ctrl+C cancels the question. " +
+			"When a plan is in play, the list also carries a row that lets the user re-read the current plan read-only " +
+			"without dismissing the question — they may open it before answering, and the question stays exactly as it was. " +
 			"Use ONLY for decisions that are important, hard to reverse, or where the request is ambiguous. " +
 			"Do NOT use for trivial implementation details — just make those yourself.",
 		promptSnippet:
@@ -50,6 +60,7 @@ export default function (pi: ExtensionAPI) {
 			"Each option must be short (one line) and self-contained; include a recommended option first and mark it '(recommended)' if you have a clear preference.",
 			"After receiving the answer, proceed exactly along the user's choice. If they typed a custom answer, follow it literally — do not fall back to your original plan.",
 			"The answer box is not a one-way door: Esc there re-shows the same options with their draft kept, Ctrl+C cancels outright. Treat a dismissed result as 'they chose not to answer', never as an answer.",
+			"The dialog may carry a row that reads the current plan (📋) — it shows the plan read-only and returns to the same question, so a user who reads it first has not answered anything yet.",
 			"Do NOT call ask_user for trivial details (naming, formatting, small implementation choices) or when the user has already decided. At most 1-2 check-ins per task unless the work genuinely branches again.",
 		],
 		parameters: Type.Object({
@@ -84,13 +95,31 @@ export default function (pi: ExtensionAPI) {
 					details: undefined,
 				};
 			}
-			const outcome = await askWithOther(ctx, {
-				question: params.question,
-				options: params.options,
-				otherLabel: OTHER,
-				answerTitle: "Your answer",
-				answerPlaceholder: `Type your own answer… (${BACK_LITERAL} returns to the options, ${CANCEL_LITERAL} cancels)`,
-			});
+			// #47: the plan owner publishes this (lib/plan-seam.ts). No seam or no plan = no extra row, which is
+			// the honest degradation rather than a row that would say "nothing to show".
+			const seam = planSeam();
+			const interludes: AskInterlude[] = seam
+				? [
+					{
+						label: PLAN_ROW,
+						available: () => seam.hasPlan(ctx),
+						run: async () => {
+							await seam.open(ctx);
+						},
+					},
+				]
+				: [];
+			const outcome = await askWithOther(
+				ctx,
+				{
+					question: params.question,
+					options: params.options,
+					otherLabel: OTHER,
+					answerTitle: "Your answer",
+					answerPlaceholder: `Type your own answer… (${BACK_LITERAL} returns to the options, ${CANCEL_LITERAL} cancels)`,
+				},
+				{ interludes },
+			);
 			switch (outcome.kind) {
 				case "option":
 					return { content: [{ type: "text", text: `User chose: ${outcome.text}` }], details: undefined };

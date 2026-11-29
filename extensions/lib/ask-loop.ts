@@ -14,6 +14,10 @@
  *   answer box  : Enter submit · Esc back to the options (draft kept) · Ctrl+C cancel everything
  *   no-key modes: type "!back" / "!cancel" instead
  *
+ * #47 added a third kind of row: an INTERLUDE (`opts.interludes`) that runs something and returns
+ * to the same list — "read the current plan while this question is up". An interlude is never an
+ * answer, and a label that collides with one of the presets is treated as the preset.
+ *
  * Plain helper module: no runtime imports (types only) and registers/creates nothing, so
  * tools/*.ts regression tests can exercise the loop without dragging in the extension graph
  * (same rule as plan-file.ts). The pi-UI side lives in ask-flow.ts.
@@ -56,6 +60,23 @@ export interface AskOptions {
 export const BACK_LITERAL = "!back";
 export const CANCEL_LITERAL = "!cancel";
 
+/**
+ * #47: a row that RUNS something and comes back to the same list — "read the plan while this
+ * question is up", in practice. It is not an answer: choosing it never resolves the dialog, it
+ * only gives the user the information they need to answer it, and the loop re-asks afterwards.
+ *
+ * `run` is the caller's business (open an overlay, print something); the loop only knows that it
+ * happens and that the question is still open. `available` is re-checked on EVERY trip, because
+ * the thing it shows can appear or vanish while the dialog sits there (a plan can be started or
+ * finished by another turn).
+ */
+export interface AskInterlude {
+	/** Row label. Appended after the presets, before the escape hatch — "Other" stays last. */
+	label: string;
+	available?(): boolean;
+	run(): Promise<void>;
+}
+
 /** Interpret a plain input line from a mode that has no Esc/Ctrl+C. */
 export function parseLiteralAnswer(value: string | undefined): DialogAnswer {
 	if (value === undefined) return { back: false }; // dismissed outright = cancel, not back
@@ -71,17 +92,31 @@ export function parseLiteralAnswer(value: string | undefined): DialogAnswer {
  */
 export const MAX_BACK_TRIPS = 25;
 
-export async function runAskLoop(host: AskHost, o: AskOptions): Promise<AskOutcome> {
+export async function runAskLoop(host: AskHost, o: AskOptions, opts: { interludes?: AskInterlude[] } = {}): Promise<AskOutcome> {
 	let draft: string | undefined;
 	for (let trip = 0; trip < MAX_BACK_TRIPS; trip++) {
 		// The list is rebuilt identically on every trip. `otherLabel` is appended when the caller
 		// did not list it, and a caller that DOES list it keeps its own row position (#9 needs
 		// "Keep planning" to stay the 2nd row while pause/exit rows come after it) — never shown
 		// twice, whichever way it got there.
+		const interludes = (opts.interludes ?? []).filter((i) => i.available?.() ?? true);
 		const list: string[] = [];
-		for (const x of [...o.options, o.otherLabel]) if (!list.includes(x)) list.push(x);
+		for (const x of [...o.options, ...interludes.map((i) => i.label), o.otherLabel]) if (!list.includes(x)) list.push(x);
 		const choice = await host.select(o.question, list);
 		if (choice === undefined) return { kind: "dismissed", stage: "options" };
+		// Only a row the caller did NOT list as a preset can be an interlude: a label collision must
+		// never turn one of the model's own options into a viewer, or the answer would be unreachable.
+		const interlude = !o.options.includes(choice) ? interludes.find((i) => i.label === choice) : undefined;
+		if (interlude) {
+			// A viewer that fails must not eat the question: swallow and re-ask. (The alternative —
+			// letting it throw — ends the tool call and loses the user's place in the dialog.)
+			try {
+				await interlude.run();
+			} catch {
+				/* the question is still the most important thing on screen */
+			}
+			continue;
+		}
 		if (choice !== o.otherLabel) return { kind: "option", text: choice };
 
 		const answer = await host.answer({

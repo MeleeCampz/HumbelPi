@@ -183,6 +183,62 @@ void (async () => {
 		check(`a literal "!backword" is an answer, not the back command`, parseLiteralAnswer("!backword").back === false);
 	}
 
+	// ── 11b. #47: an interlude row runs something and comes back to the same question ──
+	const PLAN_ROW = "📋 Read the current plan (this question stays open)";
+	{
+		const opened: string[] = [];
+		const host = new FakeHost([PLAN_ROW, OPTIONS[0]]);
+		const outcome = await runAskLoop(host, BASE, {
+			interludes: [{ label: PLAN_ROW, run: async () => { opened.push("plan"); } }],
+		});
+		check("interlude: row is offered between the presets and Other", host.selectLog[0]!.options.join("|") === [OPTIONS[0], OPTIONS[1], PLAN_ROW, OTHER].join("|"), host.selectLog[0]!.options.join("|"));
+		check("interlude: choosing it RUNS it", opened.length === 1);
+		check("interlude: the question is asked again, identically", host.selectLog.length === 2 && host.selectLog[1]!.options.join("|") === host.selectLog[0]!.options.join("|"));
+		check("interlude: it is never an answer — the later pick decides", outcome.kind === "option" && text(outcome) === OPTIONS[0], JSON.stringify(outcome));
+		check("interlude: the answer box was never involved", host.answerLog.length === 0);
+	}
+	{
+		const host = new FakeHost([OPTIONS[0]]);
+		await runAskLoop(host, BASE, { interludes: [{ label: PLAN_ROW, available: () => false, run: async () => { throw new Error("must not run"); } }] });
+		check("interlude: an unavailable one is not in the list at all", host.selectLog[0]!.options.join("|") === [...OPTIONS, OTHER].join("|"), host.selectLog[0]!.options.join("|"));
+	}
+	{
+		// The plan can be finished while the question sits there: availability is re-read every trip.
+		let live = true;
+		const host = new FakeHost([PLAN_ROW, OPTIONS[1]]);
+		await runAskLoop(host, BASE, { interludes: [{ label: PLAN_ROW, available: () => live, run: async () => { live = false; } }] });
+		check("interlude: availability is re-checked, so it can vanish mid-dialog", !host.selectLog[1]!.options.includes(PLAN_ROW), host.selectLog[1]!.options.join("|"));
+	}
+	{
+		const opened: string[] = [];
+		const host = new FakeHost([OTHER, PLAN_ROW, OTHER, OPTIONS[0]], [{ text: "half typed", back: true }, { text: "half typed", back: false }]);
+		const outcome = await runAskLoop(host, BASE, { interludes: [{ label: PLAN_ROW, run: async () => { opened.push("plan"); } }] });
+		check("interlude: a draft survives a trip through the plan", host.answerLog[1]!.draft === "half typed", JSON.stringify(host.answerLog[1]));
+		check("interlude: reading the plan does not consume the draft", outcome.kind === "custom" && text(outcome) === "half typed", JSON.stringify(outcome));
+		check("interlude: it ran once", opened.length === 1);
+	}
+	{
+		// A label collision must never shadow one of the model's own options.
+		let ran = false;
+		const host = new FakeHost([PLAN_ROW]);
+		const outcome = await runAskLoop(host, { ...BASE, options: [OPTIONS[0], PLAN_ROW] }, { interludes: [{ label: PLAN_ROW, run: async () => { ran = true; } }] });
+		check("interlude: a label that is also a preset is treated as the preset", !ran && outcome.kind === "option" && text(outcome) === PLAN_ROW, JSON.stringify(outcome));
+		check("interlude: that label is listed once", host.selectLog[0]!.options.filter((x) => x === PLAN_ROW).length === 1, host.selectLog[0]!.options.join("|"));
+	}
+	{
+		// A viewer that throws must not eat the question (the loop is the only place that knows the user is mid-answer).
+		const host = new FakeHost([PLAN_ROW, OPTIONS[1]]);
+		const outcome = await runAskLoop(host, BASE, { interludes: [{ label: PLAN_ROW, run: async () => { throw new Error("viewer blew up"); } }] });
+		check("interlude: a throwing interlude leaves the question on screen", host.selectLog.length === 2 && outcome.kind === "option" && text(outcome) === OPTIONS[1], JSON.stringify(outcome));
+	}
+	{
+		// Safety valve: someone leaning on Enter on the plan row must still terminate.
+		let calls = 0;
+		const spin: AskHost = { async select() { calls++; return PLAN_ROW; }, async answer() { return { back: false }; } };
+		const outcome = await runAskLoop(spin, BASE, { interludes: [{ label: PLAN_ROW, run: async () => {} }] });
+		check(`interlude: a forever-open viewer stops at MAX_BACK_TRIPS (${MAX_BACK_TRIPS})`, outcome.kind === "dismissed" && calls === MAX_BACK_TRIPS, `calls=${calls}`);
+	}
+
 	// ── 12. safety valve: a host that never blocks must not spin forever ──
 	{
 		let calls = 0;

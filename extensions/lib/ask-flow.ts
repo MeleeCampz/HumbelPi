@@ -15,9 +15,9 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 // only supplies it with the dictionary, the key label and the clipboard writer.
 import { createSpellcheckInputDialog } from "./dialog-input";
 import { parseLiteralAnswer, runAskLoop } from "./ask-loop";
-import type { AskHost, AskOptions, AskOutcome, DialogAnswer } from "./ask-loop";
+import type { AskHost, AskInterlude, AskOptions, AskOutcome, DialogAnswer } from "./ask-loop";
 
-export type { AskHost, AskOptions, AskOutcome, DialogAnswer } from "./ask-loop";
+export type { AskHost, AskInterlude, AskOptions, AskOutcome, DialogAnswer } from "./ask-loop";
 export { BACK_LITERAL, CANCEL_LITERAL, MAX_BACK_TRIPS, parseLiteralAnswer, runAskLoop } from "./ask-loop";
 
 /** ctx.ui-backed host for the loop. Exported so callers/tests can drive the loop by hand. */
@@ -33,7 +33,7 @@ export function makeAskHost(ctx: ExtensionContext): AskHost {
 	};
 }
 
-/** The whole flow: presets + "Other" free text + a way back to the presets. */
-export function askWithOther(ctx: ExtensionContext, o: AskOptions): Promise<AskOutcome> {
-	return runAskLoop(makeAskHost(ctx), o);
+/** The whole flow: presets + "Other" free text + a way back to the presets (+ #47's extra rows). */
+export function askWithOther(ctx: ExtensionContext, o: AskOptions, opts: { interludes?: AskInterlude[] } = {}): Promise<AskOutcome> {
+	return runAskLoop(makeAskHost(ctx), o, opts);
 }

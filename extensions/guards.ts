@@ -145,6 +145,8 @@ import {
 	type PlanStyle,
 } from "./lib/plan-doc";
 import { createPlanEditor, planPlainLines, type PlanEditorClose, type PlanEditorTheme, type PlanSection } from "./lib/plan-view";
+// #47: the ask_user dialog shows the plan read-only; this is how it reaches the viewer without owning it.
+import { setPlanSeam } from "./lib/plan-seam";
 
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
 
@@ -1507,22 +1509,39 @@ export default function (pi: ExtensionAPI) {
 	 *
 	 * Returns null when nothing could be opened (no plan bound, or no real TUI — those paths notify).
 	 */
-	async function openConsolePlanViewer(sid: string, ctx: ExtensionContext, ss: SessionState, view: { retired?: boolean; section?: PlanSection } = {}): Promise<PlanEditorClose | null> {
-		// #22: two documents, one viewer. Without `retired` this is the live plan (editable, and its edits
-		// are reported to the model by the caller). With it, it is the ARCHIVED plan: read-only, and the
-		// host's apply refuses instead of writing — a viewer must not be able to touch the checklist of a
-		// plan that already ran, and it must never touch the live plan behind it.
-		const archived = view.retired === true;
-		const doc = archived ? retiredPlanOf(ss) : consolePlanOf(ss);
+	/**
+	 * Where the overlay reads its document from, and what it is allowed to do with it. Three callers use
+	 * this shape (#47): the live console plan (editable), the archived one (read-only, finished), and the
+	 * ask_user dialog over the live plan (read-only, because its edits would go unreported to the model).
+	 */
+	interface PlanViewSource {
+		/** Fresh read of the authoritative document; null = there is nothing to show any more. */
+		getDoc(): PlanDoc | null;
+		/** Commit one operation, or refuse it with a reason the overlay prints. */
+		apply(op: PlanOp): PlanOpResult;
+		/** Present = read-only overlay, and this is the sentence explaining why. */
+		readOnlyHint?: string;
+		/** #47: what this document IS (the header label). Defaults to the editable/archived wording. */
+		heading?: string;
+		/** #47: the second hint row in a read-only overlay. Defaults to the archived-plan wording. */
+		readOnlyFooter?: string;
+		/** Shown when getDoc() has nothing (no plan bound, file deleted, …). */
+		emptyMessage: string;
+	}
+
+	/**
+	 * The overlay itself, over any source. Split out of openConsolePlanViewer (#47) so a second caller can
+	 * show the same screen for a different reason without a second copy of the panel dance below.
+	 */
+	async function openPlanOverlay(ctx: ExtensionContext, source: PlanViewSource, opts: { section?: PlanSection } = {}): Promise<PlanEditorClose | null> {
+		const doc = source.getDoc();
 		if (!doc) {
-			ctx.ui.notify(archived
-				? "No archived plan in this console yet. A finished plan is archived when you start planning again — /plan status shows what is archived."
-				: "No console plan in this console. /plan tui [task] starts one; /plan status shows a pinned plan file.", "warning");
+			ctx.ui.notify(source.emptyMessage, "warning");
 			return null;
 		}
 		if (!ctx.hasUI || typeof ctx.ui.custom !== "function") {
 			// print / rpc mode: the same document as plain text rather than a dead key handler.
-			ctx.ui.notify((archived ? ["🗂 archived plan (read-only — /plan export last [file] saves it as markdown)"] : []).concat(planPlainLines(doc)).join("\n"), "info");
+			ctx.ui.notify((source.readOnlyHint ? [`🗂 read-only view — ${source.readOnlyHint}`] : []).concat(planPlainLines(doc)).join("\n"), "info");
 			return null;
 		}
 		// Backlog #15 (measured in .pi/press raw-t.log): with the overlay open, the panel header, its hint row
@@ -1531,41 +1550,126 @@ export default function (pi: ExtensionAPI) {
 		// you are, it is a duplicate that eats rows the overlay needs. Only VISIBILITY changes: "viewer-open"
 		// is a signature no real plan can produce, so the refreshPlanPanel() below re-registers the panel after
 		// the close even when the document did not change, and nothing about wrap/budget/anchor state is touched.
-		if (ctx.hasUI && planPanelSignature !== "viewer-open") {
+		if (planPanelSignature !== "viewer-open") {
 			ctx.ui.setWidget("plan-panel", undefined);
 			planPanelSignature = "viewer-open";
 		}
 		const closed = await ctx.ui.custom<PlanEditorClose>(
 			(_tui, theme, _kb, done) => createPlanEditor(
-				{
-					getDoc: () => archived ? retiredPlanOf(loadSessionState(sid)) : consolePlanOf(loadSessionState(sid)),
-					apply: (op) => {
-						if (archived) return { ok: false, doc, log: "an archived plan is read-only", reason: "read-only" };
-						// Read-modify-write against the CURRENT document: the agent can land a plan_doc call
-						// between two keystrokes, and writing a snapshot back would roll that call over — the
-						// same rule every other state write in these extensions follows.
-						let res: PlanOpResult | null = null;
-						updateSessionState(sid, s => {
-							const r = applyPlanOp(s.planDoc ?? doc, op);
-							res = r;
-							if (r.ok) { s.planDoc = r.doc; s.planStyle = "tui"; }
-						});
-						return res ?? { ok: false, doc, log: "state write failed", reason: "state write failed" };
-					},
-					notify: (m) => ctx.ui.notify(m, "info"),
-				},
+				{ getDoc: source.getDoc, apply: source.apply, notify: (m) => ctx.ui.notify(m, "info") },
 				theme as PlanEditorTheme,
 				done,
 				// #17: the overlay reads the same preference, but the OTHER way round — unset means wrap
 				// here, because opening /plan view is a decision to read the plan properly.
 				// #23: the FULL theme, not just fg — the brief is rendered by pi's Markdown component, which
 				// wants style()/bold()/italic()/highlight() too. A narrowed theme would silently lose bold headings.
-				{ wrap: loadGuardState().planWrap ?? true, readOnly: archived, ...(view.section ? { section: view.section } : {}) },
+				{
+					wrap: loadGuardState().planWrap ?? true,
+					...(source.readOnlyHint ? { readOnly: true, readOnlyHint: source.readOnlyHint } : {}),
+					...(source.heading ? { heading: source.heading } : {}),
+					...(source.readOnlyFooter ? { readOnlyFooter: source.readOnlyFooter } : {}),
+					...(opts.section ? { section: opts.section } : {}),
+				},
 			),
 		);
 		refreshPlanPanel(ctx);
 		return closed ?? null;
 	}
+
+	async function openConsolePlanViewer(sid: string, ctx: ExtensionContext, ss: SessionState, view: { retired?: boolean; section?: PlanSection } = {}): Promise<PlanEditorClose | null> {
+		// #22: two documents, one viewer. Without `retired` this is the live plan (editable, and its edits
+		// are reported to the model by the caller). With it, it is the ARCHIVED plan: read-only, and the
+		// host's apply refuses instead of writing — a viewer must not be able to touch the checklist of a
+		// plan that already ran, and it must never touch the live plan behind it.
+		const archived = view.retired === true;
+		const source: PlanViewSource = archived
+			? {
+				getDoc: () => retiredPlanOf(loadSessionState(sid)),
+				apply: () => ({ ok: false, doc: retiredPlanOf(loadSessionState(sid)) ?? newPlanDoc(), log: "an archived plan is read-only", reason: "read-only" }),
+				readOnlyHint: "this plan is finished and kept for reference. /plan export last [file] saves a copy of it.",
+				emptyMessage: "No archived plan in this console yet. A finished plan is archived when you start planning again — /plan status shows what is archived.",
+			}
+			: {
+				getDoc: () => consolePlanOf(loadSessionState(sid)),
+				apply: (op) => {
+					// Read-modify-write against the CURRENT document: the agent can land a plan_doc call
+					// between two keystrokes, and writing a snapshot back would roll that call over — the
+					// same rule every other state write in these extensions follows.
+					let res: PlanOpResult | null = null;
+					updateSessionState(sid, s => {
+						const r = applyPlanOp(s.planDoc ?? newPlanDoc(), op);
+						res = r;
+						if (r.ok) { s.planDoc = r.doc; s.planStyle = "tui"; }
+					});
+					return res ?? { ok: false, doc: consolePlanOf(loadSessionState(sid)) ?? newPlanDoc(), log: "state write failed", reason: "state write failed" };
+				},
+				emptyMessage: "No console plan in this console. /plan tui [task] starts one; /plan status shows a pinned plan file.",
+			};
+		return openPlanOverlay(ctx, source, { ...(view.section ? { section: view.section } : {}) });
+	}
+
+	/**
+	 * #47: the read-only view of a pinned plan FILE, for the ask_user dialog. The file is the human's
+	 * document — the overlay shows it, it never writes it (that is what an editor is for, and the model is
+	 * the only writer of the console plan).
+	 */
+	function planFileSource(file: string): PlanViewSource {
+		const read = (): PlanDoc | null => {
+			try {
+				const md = fs.readFileSync(file, "utf8");
+				return md.trim() ? planDocFromMarkdown(md, { title: `📄 ${path.basename(file)}` }) : null;
+			} catch {
+				return null;
+			}
+		};
+		return {
+			getDoc: read,
+			apply: () => ({ ok: false, doc: read() ?? newPlanDoc(), log: "a plan FILE is read-only here — edit the markdown itself", reason: "read-only" }),
+			readOnlyHint: `the plan is the markdown file ${file} — edit it there. /plan view shows the console plan, which is a different thing.`,
+			heading: "📄 plan file (read-only)",
+			readOnlyFooter: "esc goes back to the question · edit the markdown file itself to change it",
+			emptyMessage: `The plan file ${file} is missing or empty — nothing to read.`,
+		};
+	}
+
+	/**
+	 * #47: what the ask_user dialog may do with the plan — see lib/plan-seam.ts for why this is a global
+	 * and not an import. Live plan first, then the archive, then a pinned plan file: the dialog offers the
+	 * row whenever ANY of them exists, and `open` shows the same one the row was offered for.
+	 */
+	setPlanSeam({
+		hasPlan: (ctx) => {
+			const ss = loadSessionState(ctx.sessionManager.getSessionId());
+			if (consolePlanOf(ss) || retiredPlanOf(ss)) return true;
+			const file = ss.planFile;
+			if (!file) return false;
+			try {
+				return fs.readFileSync(file, "utf8").trim().length > 0;
+			} catch {
+				return false;
+			}
+		},
+		open: async (ctx) => {
+			const sid = ctx.sessionManager.getSessionId();
+			const ss = loadSessionState(sid);
+			if (consolePlanOf(ss)) {
+				// Read-only, and it says why: an edit made from inside a dialog would never be reported to the
+				// model, which is the one thing the approval dialog's review row DOES do.
+				return openPlanOverlay(ctx, {
+					getDoc: () => consolePlanOf(loadSessionState(sid)),
+					apply: () => ({ ok: false, doc: consolePlanOf(loadSessionState(sid)) ?? newPlanDoc(), log: "read-only from a dialog — /plan view (with no question on screen) is the editable one", reason: "read-only" }),
+					readOnlyHint: "this question is still open, so the plan is shown read-only — close the dialog and use /plan view to edit it.",
+					heading: "📋 current plan (read-only here)",
+					readOnlyFooter: "esc goes back to the question · /plan view with no dialog up is the editable one",
+					emptyMessage: "The plan went away while this dialog was open — /plan status says what is bound now.",
+				});
+			}
+			if (retiredPlanOf(ss)) return openConsolePlanViewer(sid, ctx, ss, { retired: true });
+			if (ss.planFile) return openPlanOverlay(ctx, planFileSource(ss.planFile));
+			ctx.ui.notify("No plan to read — no console plan, no archive, and no plan file is bound in this console.", "warning");
+			return null;
+		},
+	});
 
 	/** The one place a user's hand-edits are reported to the model. `tail` is the rule that differs
 	 *  per caller: still-planning vs. approved-and-now-implementing. */

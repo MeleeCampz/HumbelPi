@@ -198,15 +198,20 @@ export function createPlanEditor(
 	host: PlanEditorHost,
 	theme: PlanEditorTheme,
 	done: (result: PlanEditorClose) => void,
-	options: { section?: PlanSection; wrap?: boolean; readOnly?: boolean } = {},
+	options: { section?: PlanSection; wrap?: boolean; readOnly?: boolean; readOnlyHint?: string; heading?: string; readOnlyFooter?: string } = {},
 ): PlanEditorComponent {
 	let section: PlanSection = options.section ?? "steps";
 	// #22: a VIEWER, not an editor — used for the retired plan. Every mutation is refused at the one
 	// choke point (apply) AND at the keys, so a viewer cannot half-work: the header and the hint line
 	// say so too, because a read-only editor that looks editable is worse than no editor.
+	//
+	// #47: the sentence is an OPTION, because "this plan is finished" is only true for the archived
+	// one. A viewer opened from a dialog over a LIVE plan has to say why IT is read-only (and where
+	// the editable view is), or the user is told something false about their own plan.
 	const readOnly = options.readOnly === true;
+	const readOnlyWhy = options.readOnlyHint ?? "this plan is finished and kept for reference. /plan export last [file] saves a copy of it.";
 	const readOnlyKey = (): void => {
-		lastLog = "read-only — this plan is finished and kept for reference. /plan export last [file] saves a copy of it.";
+		lastLog = `read-only — ${readOnlyWhy}`;
 	};
 	// #17: expanded by DEFAULT here — you opened this overlay to read the plan, and a step truncated
 	// at the terminal width is the complaint. `w` flips it; the live panel keeps the opposite default
@@ -599,10 +604,14 @@ export function createPlanEditor(
 			const w = Math.max(12, width);
 			const out: string[] = [];
 
-			const head = readOnly
-				? `🗂 PREVIOUS PLAN (retired) — ${d?.title || "(untitled)"} · ${p.done + p.dropped}/${p.total} settled · rev ${d?.revised ?? 0}`
-				: `📋 console plan — ${d?.title || "(untitled)"} · ${p.done}/${p.total} done${p.doing ? ` · ◐ ${p.doing} doing` : ""}${p.dropped ? ` · ✗ ${p.dropped} dropped` : ""} · rev ${d?.revised ?? 0}`;
-			out.push(theme.fg("accent", head));
+			// #47: the heading names the DOCUMENT, not the read-only-ness. "PREVIOUS PLAN (retired)" is a
+			// statement about which plan this is; a dialog showing the LIVE plan read-only must not claim the
+			// plan is finished, so callers can name their own document.
+			const heading = options.heading ?? (readOnly ? "🗂 PREVIOUS PLAN (retired)" : "📋 console plan");
+			const counts = readOnly
+				? `${p.done + p.dropped}/${p.total} settled`
+				: `${p.done}/${p.total} done${p.doing ? ` · ◐ ${p.doing} doing` : ""}${p.dropped ? ` · ✗ ${p.dropped} dropped` : ""}`;
+			out.push(theme.fg("accent", `${heading} — ${d?.title || "(untitled)"} · ${counts} · rev ${d?.revised ?? 0}`));
 			if (d?.task) out.push(theme.fg("muted", `task: ${d.task}`));
 			const bar = (labels: Record<PlanSection, string>) => SECTION_ORDER.map((s) => {
 				const n = s === "steps" ? p.total : s === "brief" ? (d?.brief ? briefLinesOf(d).length : 0) : notesOf(d, s).length;
@@ -620,11 +629,11 @@ export function createPlanEditor(
 					? "read-only viewer · ↑↓ line · g top · G end · Tab section · esc close"
 					: "↑↓ line · g top · G end · b f page · Tab section"));
 				out.push(theme.fg("dim", readOnly
-					? "⏎ edits nothing here · b f page · /plan export last saves it"
+					? options.readOnlyFooter ?? "⏎ edits nothing here · b f page · /plan export last saves it"
 					: "⏎ or e edits the line · a adds · D twice deletes · rendered markdown"));
 			} else if (readOnly) {
 				out.push(theme.fg("dim", "read-only viewer · ↑↓ move · g top · G end · Tab section · esc close"));
-				out.push(theme.fg("dim", "w wrap · b f page · /plan export last [file] saves this plan"));
+				out.push(theme.fg("dim", options.readOnlyFooter ?? "w wrap · b f page · /plan export last [file] saves this plan"));
 			} else {
 				out.push(theme.fg("dim", "↑↓ move · Tab section · e/⏎ edit · a add · x status · D drop/remove"));
 				out.push(theme.fg("dim", `[ ] reorder · g top G end · b f page · w ${wrapRows ? "compact" : "expand"} lines · esc close`));

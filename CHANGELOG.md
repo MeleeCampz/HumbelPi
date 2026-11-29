@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.1 — 2026-11-29
+
+### Ask user: read the plan while the question is up (#47)
+
+- **A row in the `ask_user` list: `📋 Read the current plan`.** Half of the reason a dialog is annoying is
+  that it takes the keyboard away exactly when you need to look something up; the plan is the one document
+  the answer usually depends on. Choosing the row opens the plan in the read-only overlay (the same screen
+  `/plan view` uses) and `esc` returns to the same question with the draft intact. It is an *interlude*, not
+  an answer: it never resolves the tool call, so a stray `enter` on it cannot pick anything. Offered only
+  when a plan exists — live console plan, the archive, or a pinned plan file with content — and re-checked on
+  every trip, so a plan that finishes while the dialog sits there takes the row with it.
+- **Read-only on purpose.** An edit made from inside a dialog would never be reported to the model (the
+  approval dialog's 👀 row *can* edit because its caller sends the changes), so the viewer refuses edits and
+  names the reason, and the header says `current plan (read-only here)` rather than borrowing the archive's
+  `PREVIOUS PLAN (retired)` wording — which is what a read-only viewer over a live plan would otherwise have
+  claimed.
+- **New `AskInterlude` in `lib/ask-loop.ts`** (`runAskLoop(host, opts, { interludes })`): rows that run
+  something and come back to the same list, with a label-collision rule (an interlude never shadows one of
+  the model's own options), availability re-checked per trip, a throwing interlude that cannot eat the
+  question, and the existing 25-trip safety valve.
+- **`lib/plan-seam.ts`**: guards owns the viewer and the live panel, ask-user only asks — the same seam
+  pattern `dialog-input.ts`/`spellcheck.ts` already use, so the dialog never registers a second panel or a
+  second viewer. No seam = no row, which is the honest degradation.
+- Verified: `tools/test-ask-flow.ts` (18 new checks: row order, never-an-answer, availability per trip, draft
+  survival, label collision, throwing interlude, trip bound), `tools/test-plan-view.ts` (5 new checks on the
+  caller-supplied heading/hint), and press scenarios **u** (row offered → overlay over the live plan → an
+  editing key refused with the reason → `esc` back to the same question → answering still works, 15 checks)
+  and **v** (no plan → no row, list is exactly the model's options + Other, 5 checks) in a real pi.
+
 ## 0.4.0 — 2026-11-29
 
 ### Web search rebuilt, and `web_fetch` to read what it finds

@@ -424,8 +424,18 @@ no post-enter confirmation: the text is sent exactly as typed.
   you typed kept as a draft (change your mind without losing anything, then pick a preset),
   `ctrl+c` cancels the question outright. In the option list itself `enter` picks and
   `esc`/`ctrl+c` dismiss. In non-TUI modes (rpc/print) type `!back` or `!cancel` instead.
+- **Read the plan without losing the question** (#47): when a plan is in play, the list carries a
+  `📋 Read the current plan` row. It opens the plan in the read-only overlay — the same screen
+  `/plan view` uses — and `esc` puts you back in front of the same question, draft intact. It is not an
+  answer, so `enter` on it never picks anything; the row is absent when nothing is planned.
+  Read-only is deliberate: an edit made from inside a dialog would never reach the model (the approval
+  dialog's 👀 row *can* edit because a caller there reports the changes), so an editing key explains
+  itself instead of looking broken.
 - Loop + tests: `extensions/lib/ask-loop.ts` (pure) / `extensions/lib/ask-flow.ts` (ctx.ui
-  wiring); regression test `tools/test-ask-flow.ts` (`npx tsx tools/test-ask-flow.ts`).
+  wiring); regression test `tools/test-ask-flow.ts` (`npx tsx tools/test-ask-flow.ts`). The plan row is
+  an *interlude* (`runAskLoop(host, opts, { interludes })`): a row that shows something and returns to the
+  same list — the plan owner publishes it through `extensions/lib/plan-seam.ts`, and with no plan (or no
+  guards extension) the row simply is not there.
 
 ## Web search
 

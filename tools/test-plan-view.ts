@@ -38,7 +38,10 @@ interface Fake {
 	close: PlanEditorClose | null;
 }
 
-function fresh(doc: PlanDoc | null = newPlanDoc({ title: "Test plan", task: "the request" }), options: { section?: PlanSection; wrap?: boolean; readOnly?: boolean } = {}) {
+function fresh(
+	doc: PlanDoc | null = newPlanDoc({ title: "Test plan", task: "the request" }),
+	options: { section?: PlanSection; wrap?: boolean; readOnly?: boolean; readOnlyHint?: string; heading?: string; readOnlyFooter?: string } = {},
+) {
 	const f: Fake = { doc, ops: [], logs: [], close: null };
 	const c = createPlanEditor(
 		{
@@ -698,6 +701,25 @@ void (() => {
 	}
 	check("the host's apply was never called (the archive is untouchable)", ro.f.ops.length === 0, JSON.stringify(ro.f.ops));
 	check("and the document's revision never moved", ro.f.doc?.revised === d.revised, `${ro.f.doc?.revised} vs ${d.revised}`);
+
+	// ── #47: a read-only view of a LIVE plan must not borrow the archive's wording ──
+	// The dialog's viewer (ask_user's plan row) shows the plan that is still in play. Calling it
+	// "PREVIOUS PLAN (retired)" would be a lie about the user's own plan, and pointing at
+	// "/plan export last" would export a different document than the one on screen.
+	const dialogDoc = applyPlanOp(newPlanDoc({ title: "Live plan", task: "the current request" }), { action: "add", text: "a step the user came here to read" }).doc;
+	const dialogView = fresh(dialogDoc, {
+		readOnly: true,
+		heading: "📋 current plan (read-only here)",
+		readOnlyHint: "this question is still open, so the plan is shown read-only",
+		readOnlyFooter: "esc goes back to the question",
+	});
+	lines = dialogView.text();
+	check("#47: the heading is the caller's, not the archive's", lines[0]!.includes("📋 current plan (read-only here)") && !lines[0]!.includes("PREVIOUS PLAN"), lines[0]);
+	check("#47: the hint row is the caller's", lines.some((x) => x.includes("esc goes back to the question")), JSON.stringify(lines.slice(2, 5)));
+	check("#47: it does not advertise the archive export", !lines.some((x) => x.includes("/plan export last")), JSON.stringify(lines.slice(2, 5)));
+	dialogView.c.handleInput("x");
+	check("#47: a refused key gives the caller's reason", dialogView.text().at(-1)!.includes("this question is still open"), dialogView.text().at(-1));
+	check("#47: and it still refuses", dialogView.f.ops.length === 0, JSON.stringify(dialogView.f.ops));
 
 	// Reading it still works — that is the whole point of keeping it.
 	const cursorRow = () => ro.text().findIndex((x) => x.includes("❯"));
