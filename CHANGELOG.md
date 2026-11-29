@@ -17,8 +17,13 @@ The camera had a tool; now the desktop has one too, and it is the same machinery
   `-Cmd Doctor` now also reports whether the ffmpeg build has gdigrab (separate from the libavformat gate).
 - Cost shape: 1 fps snapshot feed, producer exits when idle (free when unused), ~2 s cold start, ~250 KB per
   frame. `bin/camshot.mjs --src=screen` works from any folder.
-- Tests: 50 → 58 assertions (screen tool registered, guidelines name it, shared look budget, `latest-screen.jpg`
-  twin written, camera `latest.jpg` untouched).
+- Tests: 50 → **60** assertions (screen tool registered, guidelines name it, shared look budget,
+  `latest-screen.jpg` twin written, camera `latest.jpg` untouched, the env layer wins over both files, a
+  hostile stream name stays inside the frames dir).
+- Quality pass fixes: `CAM_*` env vars now cover **every** setting (they were documented but only `CAM_URL`,
+  credentials and `CAM_STATE_DIR` were read); stream names are sanitised before they reach a filename; the
+  documented log files are the ones the script writes (`cam-host.log`, `cam-host.log.err` — there is no pid
+  file); the `camhost` command list in the README/manual is the real ValidateSet.
 
 ## 0.2.0 — 2026-11-29
 

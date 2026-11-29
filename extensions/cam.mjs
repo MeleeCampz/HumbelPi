@@ -202,6 +202,28 @@ function loadConfig(ctx) {
   if (proj) Object.assign(cfg, proj);
   // Where the credentials in cfg came from. A global cam.json that holds a password does NOT make that
   // password "his project setting" - saveConfig would then copy it into a tracked project file.
+  // The env layer, last of all: the same key names the config files use, upper-cased. This is the only layer a
+  // container can be handed without writing a file, so it has to exist for every setting - not just the
+  // credentials (see tools/sbx-pi.sh). CAM_URL stays special-cased: it is an override that replaces the host
+  // list outright, not "a host".
+  const ENV_KEYS = {
+    CAM_STREAM: "stream",
+    CAM_SCREEN_STREAM: "screen_stream",
+    CAM_DIR: "dir",
+    CAM_W: "w",
+    CAM_H: "h",
+    CAM_ROTATE: "rotate",
+    CAM_CACHE: "cache",
+    CAM_WATCH_MIN: "watch_min",
+    CAM_WATCH: "watch",
+  };
+  for (const [env, key] of Object.entries(ENV_KEYS)) {
+    const v = process.env[env];
+    if (v === undefined || v === "") continue;
+    if (["w", "h", "rotate", "watch_min"].includes(key)) cfg[key] = Number(v) || 0;
+    else if (key === "watch") cfg.watch = v === "1" || v.toLowerCase() === "true";
+    else cfg[key] = v;
+  }
   if (process.env.CAM_URL) cfg.hosts = [process.env.CAM_URL]; // override, not preference - a forced route must not fall back to a stale list
   const creds = loadCreds(cfg, { project: !!(proj && proj.user && proj.pass), machine: !!(g && g.user && g.pass) });
   if (creds) {
@@ -342,9 +364,18 @@ function snapDir(ctx, cfg) {
   return d;
 }
 
+// A stream name reaches the filesystem, and a config is not a trusted program: "../../x" as a stream name
+// must not be able to write outside the frames dir. Everything that is not [A-Za-z0-9._-] becomes "_" (the
+// dots stay, so a name like "cam.2" is preserved; ".." alone is harmless once separators are gone).
+function safeStream(stream) {
+  return String(stream ?? "cam")
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .slice(0, 64) || "cam";
+}
+
 function snapshotName(stream) {
   const ts = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "_");
-  return `${stream}_${ts}.jpg`;
+  return `${safeStream(stream)}_${ts}.jpg`;
 }
 
 async function grab(ctx, cfg, stream, opts = {}) {
@@ -373,7 +404,7 @@ async function grab(ctx, cfg, stream, opts = {}) {
     // latest.jpg is the DEFAULT stream's twin - the name every doc and the old CLI use. Any other stream gets
     // its own latest-<stream>.jpg, so a screenshot cannot silently overwrite the camera's latest frame (or
     // the other way round).
-    const twin = streamName === cfg.stream ? "latest.jpg" : `latest-${streamName}.jpg`;
+    const twin = streamName === cfg.stream ? "latest.jpg" : `latest-${safeStream(streamName)}.jpg`;
     writeFileSync(join(dir, twin), buf);
     return { path, bytes: buf.length, host: hit.host, query: q.toString() };
   } catch (e) {

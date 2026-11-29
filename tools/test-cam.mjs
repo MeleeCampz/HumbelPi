@@ -24,7 +24,7 @@
  */
 
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import camExtension, { listStreams, loadConfig } from "../extensions/cam.mjs";
@@ -320,6 +320,14 @@ const forced = loadConfig({ cwd: preRepo });
 ok(forced.hosts.length === 1 && forced.hosts[0] === "http://forced:1984", "CAM_URL beats both files and leaves no fallback list", JSON.stringify(forced.hosts));
 delete process.env.CAM_URL;
 ok(loadConfig({ cwd: preRepo }).hosts[0] === "http://global:1984", "without CAM_URL the machine file's hosts are used", JSON.stringify(loadConfig({ cwd: preRepo }).hosts));
+// The env layer covers every setting, not just the route and the credentials - it is the only layer a container
+// can be handed without writing a file, which is why the docs list CAM_STREAM/CAM_W/... at all.
+process.env.CAM_STREAM = "envstream";
+process.env.CAM_W = "123";
+const envCfg = loadConfig({ cwd: preRepo });
+ok(envCfg.stream === "envstream" && envCfg.w === 123, "CAM_STREAM/CAM_W are a real config layer, above both files", `stream=${envCfg.stream} w=${envCfg.w}`);
+delete process.env.CAM_STREAM;
+delete process.env.CAM_W;
 // A password in the MACHINE file must not be copied into a project file by a later `set` - the same rule as
 // the YAML, reached by a different source.
 writeFileSync(join(preState, "cam.json"), JSON.stringify({ user: "globaluser", pass: "globalpass" }));
@@ -410,6 +418,15 @@ ok(toolFrames.includes("latest-screen.jpg"), "a latest-screen.jpg twin was writt
 const latestLen = readFileSync(join(toolRepo, "downloads", "CAM", "latest.jpg")).length;
 ok(latestLen === onDisk.length, "the screenshot did not overwrite the camera's latest.jpg", `${latestLen} vs ${onDisk.length}`);
 ok(scr.details.bytes > onDisk.length, "the screen bytes are the screen stream's bytes, not the camera's", `${scr.details.bytes} vs ${onDisk.length}`);
+
+// A stream name is config, not a program: it reaches the filesystem, so it must not be able to climb out of the
+// frames dir. "a/../../b" becomes one harmless filename (dots stay, separators do not).
+const weird = await tool.execute("call-5", { src: "a/../../b", force: true }, undefined, undefined, toolCtx);
+ok(
+  existsSync(weird.details.path) && norm(weird.details.path).startsWith(norm(join(toolRepo, "downloads", "CAM")) + "/"),
+  "a hostile stream name still lands inside the frames dir",
+  weird.details.path,
+);
 
 function existsInStateHome(p) {
   return norm(p).includes(norm(join(STATE, "cam", "frames")));

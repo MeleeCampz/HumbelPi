@@ -17,7 +17,7 @@ move: a project's `git status` must not show camera noise.
 | state home | `CAM_STATE_DIR` or `~/.pi/agent/cam` |
 | binary | `<state home>/go2rtc.exe` |
 | service config (YAML) | `<state home>/go2rtc.yaml` |
-| service logs, pid | `<state home>/cam-host.log`, `cam-host.pid`, `cam-host.err.log` |
+| service logs | `<state home>/cam-host.log`, `<state home>/cam-host.log.err` |
 | snapshots | `<state home>/cam/frames/` (unless a project sets `dir`) |
 | machine config | `~/.pi/agent/cam.json` |
 | project config | `<project>/.pi/cam.json` |
@@ -35,9 +35,10 @@ Later wins. Three homes plus the environment:
    `w=0 h=0 rotate=0 cache=""`, `watch=false`, `watch_min=20`, `dir=""`.
 2. **`~/.pi/agent/cam.json`** — the whole machine's camera: hosts, device/stream name, rotation, `watch_min`.
 3. **`<project>/.pi/cam.json`** — what this project decides: `dir` for its own frames, a different stream.
-4. **`CAM_*` env** — `CAM_URL` (comma-separated host list, replaces the fallback chain entirely — a diagnostic
-   must not silently fall back to a host you did not ask about), `CAM_STREAM`, `CAM_DIR`, `CAM_W`, `CAM_H`,
-   `CAM_ROTATE`, `CAM_CACHE`, `CAM_USER`, `CAM_PASS`, `CAM_STATE_DIR`, `CAM_WATCH_MIN`, `CAM_WATCH=1`.
+4. **`CAM_*` env** — every config key, upper-cased: `CAM_STREAM`, `CAM_SCREEN_STREAM`, `CAM_DIR`, `CAM_W`,
+   `CAM_H`, `CAM_ROTATE`, `CAM_CACHE`, `CAM_WATCH_MIN`, `CAM_WATCH=1`, plus the credentials (`CAM_USER`,
+   `CAM_PASS`) and `CAM_STATE_DIR` for the whole state home. `CAM_URL` is special: it replaces the host list
+   entirely — a forced route must not silently fall back to a host you did not ask about.
 
 The **credential order is a different order on purpose**: `CAM_USER`/`CAM_PASS` → `<project>/.pi/cam.json` →
 `~/.pi/agent/cam.json` → `~/.pi/agent/cam.env` → `<state home>/go2rtc.yaml`. A project that needs its own credentials can put them in
@@ -149,7 +150,7 @@ launch (mode 600, key names echoed, never the values). No manual step; verified 
 
 ## The traps, in the code where they bite
 
-Five comments in `extensions/cam.mjs` carry the traps, in the function that would otherwise walk back into them
+The comments in `extensions/cam.mjs` carry the traps, in the function that would otherwise walk back into them
 (read them before editing anything in this feature): `probeHosts` (the 404 that isn't a dead service), `takeFrame`
 (the cooldown as an answer rather than a refusal), `loadConfig`/`saveConfig` (why derived credentials are never
 persisted), `yamlCreds` (why only the `api:` block counts), and the tool registration (why an image block belongs
