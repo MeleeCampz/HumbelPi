@@ -7,7 +7,9 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
   "include": [
     "../extensions/**/*.ts",
@@ -17,6 +19,7 @@
     "./test-dialog-select.ts",
     "./test-compaction-thinking.ts",
     "./test-plan-doc.ts",
-    "./test-plan-view.ts"
+    "./test-plan-view.ts",
+    "./test-push-guard.ts"
   ]
 }

@@ -25,14 +25,26 @@ export interface SearchResult {
 
 const UA = `pi-web-search/1.0 (${os.platform()}; node ${process.version})`;
 
+// Every backend gets a deadline. Without one, a provider that accepts the connection and then stalls
+// (rate-limit tarpits, a captive portal, a DNS answer that never completes) hangs the tool call for as
+// long as the socket stays open — there is no pi-level timeout to save it. 20 s is generous for a search
+// and still short enough that the fallback chain reaches DuckDuckGo while the human is still waiting.
+const SEARCH_TIMEOUT_MS = Number(process.env.HUMBEL_PI_SEARCH_TIMEOUT_MS) > 0 ? Number(process.env.HUMBEL_PI_SEARCH_TIMEOUT_MS) : 20_000;
+
+/** The caller's abort signal (tool cancel) plus our deadline, whichever fires first. */
+function deadline(signal?: AbortSignal): AbortSignal {
+	const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 // ── backends ────────────────────────────────────────────────────
 
-async function braveSearch(query: string, count: number): Promise<SearchResult[]> {
+async function braveSearch(query: string, count: number, signal?: AbortSignal): Promise<SearchResult[]> {
 	const key = process.env.BRAVE_API_KEY;
 	if (!key) throw new Error("no key");
 	const res = await fetch(
 		`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${count}`,
-		{ headers: { Accept: "application/json", "X-Subscription-Token": key } },
+		{ headers: { Accept: "application/json", "X-Subscription-Token": key }, signal: deadline(signal) },
 	);
 	if (!res.ok) throw new Error(`Brave API ${res.status}: ${(await res.text()).slice(0, 200)}`);
 	const data = (await res.json()) as { web?: { results?: { title?: string; url?: string; description?: string }[] } };
@@ -43,13 +55,14 @@ async function braveSearch(query: string, count: number): Promise<SearchResult[]
 	}));
 }
 
-async function tavilySearch(query: string, count: number): Promise<SearchResult[]> {
+async function tavilySearch(query: string, count: number, signal?: AbortSignal): Promise<SearchResult[]> {
 	const key = process.env.TAVILY_API_KEY;
 	if (!key) throw new Error("no key");
 	const res = await fetch("https://api.tavily.com/search", {
 		method: "POST",
 		headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
 		body: JSON.stringify({ query, max_results: count }),
+		signal: deadline(signal),
 	});
 	if (!res.ok) throw new Error(`Tavily API ${res.status}: ${(await res.text()).slice(0, 200)}`);
 	const data = (await res.json()) as { results?: { title?: string; url?: string; content?: string }[] };
@@ -72,11 +85,12 @@ function decodeDdgHref(href: string): string {
 	return href;
 }
 
-async function ddgSearch(query: string, count: number): Promise<SearchResult[]> {
+async function ddgSearch(query: string, count: number, signal?: AbortSignal): Promise<SearchResult[]> {
 	const res = await fetch("https://html.duckduckgo.com/html/", {
 		method: "POST",
 		headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA },
 		body: `q=${encodeURIComponent(query)}`,
+		signal: deadline(signal),
 	});
 	if (!res.ok) throw new Error(`DuckDuckGo ${res.status}`);
 	const html = await res.text();
@@ -98,8 +112,8 @@ function stripTags(s: string): string {
 	return s.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").trim();
 }
 
-export async function webSearch(query: string, count = 5): Promise<{ backend: string; results: SearchResult[] }> {
-	const backends: [string, (q: string, c: number) => Promise<SearchResult[]>][] = [
+export async function webSearch(query: string, count = 5, signal?: AbortSignal): Promise<{ backend: string; results: SearchResult[] }> {
+	const backends: [string, (q: string, c: number, s?: AbortSignal) => Promise<SearchResult[]>][] = [
 		["brave", braveSearch],
 		["tavily", tavilySearch],
 		["duckduckgo", ddgSearch],
@@ -107,7 +121,7 @@ export async function webSearch(query: string, count = 5): Promise<{ backend: st
 	let lastErr: unknown;
 	for (const [name, fn] of backends) {
 		try {
-			const results = await fn(query, count);
+			const results = await fn(query, count, signal);
 			if (results.length > 0 || name === "duckduckgo") return { backend: name, results };
 			lastErr = new Error("no results");
 		} catch (e) {
@@ -135,7 +149,16 @@ export default function (pi: ExtensionAPI) {
 		executionMode: "parallel",
 
 		async execute(_id, params, signal) {
-			const { backend, results } = await webSearch(params.query, Math.min(Math.max(1, params.count ?? 5), 10));
+			// The signal goes into the search, not just a check after it: pi cancelling the tool call must
+			// abort the in-flight request, and each backend has its own 20 s deadline underneath.
+			let out: { backend: string; results: SearchResult[] };
+			try {
+				out = await webSearch(params.query, Math.min(Math.max(1, params.count ?? 5), 10), signal);
+			} catch (e) {
+				const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
+				throw new Error(timedOut ? `search timed out after ${SEARCH_TIMEOUT_MS / 1000}s (all backends)` : `search failed: ${e instanceof Error ? e.message : String(e)}`);
+			}
+			const { backend, results } = out;
 			if (signal?.aborted) throw new Error("aborted");
 			if (results.length === 0) {
 				return { content: [{ type: "text", text: `No results for "${params.query}"` }], details: undefined };

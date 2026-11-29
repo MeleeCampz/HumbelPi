@@ -430,6 +430,9 @@ no post-enter confirmation: the text is sent exactly as typed.
 - Registers a `web_search` tool in every project.
 - Backends are tried in order: `BRAVE_API_KEY` (Brave Search API) →
   `TAVILY_API_KEY` (Tavily) → DuckDuckGo HTML (no key required).
+- **Every request has a 20 s deadline** (`HUMBEL_PI_SEARCH_TIMEOUT_MS` to change it) and pi cancelling the
+  tool call aborts the request in flight — a provider that stalls falls through to the next backend instead of
+  hanging the tool. A fully stalled chain says `search timed out after 20s (all backends)`.
 - For full page content after a search, the agent just curls the URL.
 
 ## Performance stats

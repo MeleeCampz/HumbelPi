@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.1 — 2026-11-29
+
+### Bug scan: web search deadlines, a push-guard hole, and case-folding
+
+- **`web_search` had no request timeout at all.** A provider that accepted the connection and then stalled — a
+  rate-limit tarpit, a captive portal — hung the tool call for as long as the socket stayed open. Every
+  backend now carries a 20 s deadline (`HUMBEL_PI_SEARCH_TIMEOUT_MS`) and pi's cancel signal aborts the
+  request in flight, so a stall falls through to the next backend. Verified with a stalled fetch: three
+  backends at 300 ms each fail in 937 ms with a `TimeoutError`, and the tool reports
+  `search timed out after Ns (all backends)`.
+- **The push guard read only the first branch of `git push`.** `git push origin feature main` flagged
+  `feature` and pushed `main` unflagged; `--all` / `--mirror` were not handled at all; `git -C <dir> push`
+  did not match the detector. All three fixed (every positional is a refspec, `HEAD` resolves, `--all` /
+  `--mirror` flag as `ALL branches`, and global git options are allowed before `push`), with a new regression
+  test against a throwaway repo: `tools/test-push-guard.ts` (11 checks), now in the strict typecheck project.
+- **`samePath()` lowercased on every platform.** On a case-sensitive filesystem that calls `/Home/a` and
+  `/home/a` the same file — a guard letting through a write it should have blocked. Case-folding is now
+  Windows/macOS only.
+
 ## 0.3.0 — 2026-11-29
 
 ### Screenshots: the `screen` tool

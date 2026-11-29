@@ -374,8 +374,12 @@ export function commandWrites(command: string): boolean {
 
 /** Normalized path comparison (case + separator insensitive). */
 function samePath(a: string, b: string): boolean {
-	const n = (x: string) => x.toLowerCase().split(String.fromCharCode(92)).join("/").replace(/\/+$/, "");
-	return n(a) === n(b);
+	const n = (x: string) => x.split(String.fromCharCode(92)).join("/").replace(/\/+$/, "");
+	const [x, y] = [n(a), n(b)];
+	// Case-fold on the platforms whose filesystems do (Windows, macOS); Linux is case-sensitive, and
+	// lowercasing there would call /Home/a and /home/a the same file - a guard letting through a write it
+	// should have blocked.
+	return process.platform === "linux" ? x === y : x.toLowerCase() === y.toLowerCase();
 }
 
 /**
@@ -581,7 +585,24 @@ function git(cwd: string, args: string[]): Promise<string | null> {
 	});
 }
 
-async function pushTargets(cwd: string, rawArgs: string): Promise<string[]> {
+async function currentBranch(cwd: string): Promise<string> {
+	const cur = await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+	return cur && cur !== "HEAD" ? cur : "";
+}
+
+/** Does this push segment carry a flag that pushes every branch, protected ones included? */
+export function pushFlagsAllBranches(segment: string): boolean {
+	return /--all\b|--mirror\b/.test(segment);
+}
+
+/**
+ * Branches a `git push` segment can land on. Exported for the regression test.
+ *
+ * EVERY positional after the remote is a refspec: `git push origin feature main` pushes both, so checking
+ * only the first one lets a protected branch through unflagged. That was a real hole in this guard — the
+ * `!targets.length` condition that used to be here was the bug.
+ */
+export async function pushTargets(cwd: string, rawArgs: string): Promise<string[]> {
 	const remotes = new Set(((await git(cwd, ["remote"])) ?? "").split("\n").filter(Boolean));
 	const args = rawArgs.split(/\s+/).filter((a) => a && !a.startsWith("-"));
 	const targets: string[] = [];
@@ -591,20 +612,26 @@ async function pushTargets(cwd: string, rawArgs: string): Promise<string[]> {
 			const dst = a.split(":")[1];
 			const branch = dst.replace(/^refs\/(heads\/)?/, "").replace(/\/$/, "");
 			if (branch) targets.push(branch);
-		} else if (!targets.length && !a.includes("..")) {
-			targets.push(a.replace(/^refs\/heads\//, ""));
+		} else if (!a.includes("..")) {
+			// `HEAD` is not a branch name — resolve it, or `git push origin HEAD` would sail past the guard.
+			const name = a.replace(/^refs\/heads\//, "");
+			targets.push(name === "HEAD" ? await currentBranch(cwd) : name);
 		}
 	}
-	if (targets.length === 0) {
-		const cur = await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
-		if (cur && cur !== "HEAD") targets.push(cur);
+	const unique = [...new Set(targets.filter(Boolean))];
+	if (unique.length === 0) {
+		const cur = await currentBranch(cwd);
+		if (cur) unique.push(cur);
 	}
-	return targets;
+	return unique;
 }
 
 // ── extension ───────────────────────────────────────────────────
 
 type Decision = "once" | "always" | "ro" | "block";
+
+/** Label for `git push --all|--mirror` in the push-guard dialog; not a branch, on purpose. */
+const ALL_BRANCHES_MARKER = "ALL branches (--all / --mirror)";
 
 /** Terminal window/tab title: guard marker always visible, no console line needed. */
 function applyTitle(ctx: ExtensionContext): void {
@@ -887,15 +914,20 @@ export default function (pi: ExtensionAPI) {
 		// ── 2. git push guard ──
 		if (state.pushGuardEnabled && event.toolName === "bash") {
 			const command = (event.input.command as string) ?? "";
-			if (/\bgit\s+push\b/.test(command)) {
+			// `git -C <dir> push` and `git -c k=v push` are real forms; the plain `git\s+push` regex missed both,
+			// which is another way past this dialog.
+			const pushRe = /\bgit(?:\s+-C\s+\S+|\s+--git-dir=\S+|\s+--work-tree=\S+|\s+-c\s+\S+)*\s+push\b/g;
+			if (pushRe.test(command)) {
 				const flagged: string[] = [];
-				for (const m of command.matchAll(/\bgit\s+push\b/g)) {
+				for (const m of command.matchAll(pushRe)) {
 					const segment = command.slice(m.index + m[0].length).split(/&&|\|\||;|\|/)[0] ?? "";
 					for (const t of await pushTargets(cwd, segment)) {
 						if (PROTECTED_BRANCHES.has(t) && !state.allowedBranches.includes(t) && !flagged.includes(t)) {
 							flagged.push(t);
 						}
 					}
+					// `--all` / `--mirror` push protected branches without naming one.
+					if (pushFlagsAllBranches(segment) && !flagged.includes(ALL_BRANCHES_MARKER)) flagged.push(ALL_BRANCHES_MARKER);
 				}
 				if (flagged.length > 0) {
 					const label = `git push → ${flagged.join(", ")}`;
