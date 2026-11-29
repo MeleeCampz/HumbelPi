@@ -202,6 +202,8 @@ if [ "${#CAM_SYNCED[@]}" -gt 0 ]; then
   else
     echo "[warn] could not write ~/.pi/agent/cam.env in $NAME"
   fi
+fi
+
 # remote-pi was removed from the global setup (backlog #15) — strip it from any
 # sandbox that still carries it. Idempotent no-op on clean sandboxes; non-pi
 # sandboxes simply fail the check and are skipped.
