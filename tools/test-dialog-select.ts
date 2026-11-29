@@ -542,6 +542,79 @@ async function main(): Promise<void> {
 		setDialogSpellPaint(null);
 	}
 
+	// ── 14. multi-line answer box (backlog #26) ──
+	console.log("14. multi-line answer box (shift+enter / ctrl+j)");
+	{
+		const SHIFT_ENTER = "\x1b[13;2u"; // kitty shift+enter; the xterm form is ESC[13;2~
+		const SUP = "\x1b[1;2A", SDOWN = "\x1b[1;2B";
+		const UP = "\x1b[A", DOWN = "\x1b[B";
+
+		const a = mk("");
+		a.handleInput("ab");
+		a.handleInput(SHIFT_ENTER);
+		a.handleInput("cd");
+		check("shift+enter inserts a line break", a.getValue() === "ab\ncd", JSON.stringify(a.getValue()));
+		check("the box renders one row per line", a.render(40).length === 2, JSON.stringify(a.render(40)));
+		check("both lines are on screen", a.render(40).join("\n").includes("ab") && a.render(40).join("\n").includes("cd"));
+
+		const j = mk("");
+		j.handleInput("x");
+		j.handleInput("\n"); // ctrl+j is a bare \n
+		j.handleInput("y");
+		check("ctrl+j is a newline key too", j.getValue() === "x\ny", JSON.stringify(j.getValue()));
+
+		const p = mk("");
+		p.handleInput("\x1b[200~a\nb\x1b[201~");
+		check("a bracketed paste keeps its line breaks (stock Input deletes them)", p.getValue() === "a\nb", JSON.stringify(p.getValue()));
+		check("and the pasted block renders as two rows", p.render(40).length === 2, JSON.stringify(p.render(40)));
+
+		const m = mk("ab\ncd"); // seeded through paste, so this proves the draft path too
+		check("a restored multi-line draft is not flattened", m.getValue() === "ab\ncd");
+		m.handleInput(UP);
+		check("Up keeps the column on the previous line", caret(m) === 2, String(caret(m)));
+		m.handleInput(DOWN);
+		check("Down comes back to the same column", caret(m) === 5, String(caret(m)));
+		m.handleInput(HOME);
+		check("Home goes to the START OF THE LINE, not the value", caret(m) === 3, String(caret(m)));
+		m.handleInput(BACKSPACE);
+		check("Backspace at a line start joins the lines", m.getValue() === "abcd", JSON.stringify(m.getValue()));
+
+		const s = mk("ab\ncd");
+		s.handleInput(SUP);
+		check("shift+up extends the selection across the line break", sel(s) === "\ncd", JSON.stringify(sel(s)));
+		s.handleInput(SDOWN);
+		check("shift+down collapses it back to nothing at the same column", sel(s) === null, JSON.stringify(sel(s)));
+
+		const selAll = mk("ab\ncd");
+		selAll.handleInput(CTRL_A);
+		check("ctrl+a selects the whole multi-line value", sel(selAll) === "ab\ncd", JSON.stringify(sel(selAll)));
+		check("and the selection is painted on both rows", selAll.render(40).filter((r) => r.includes(SELECTION_ON)).length === 2, JSON.stringify(selAll.render(40)));
+		clipboard = [];
+		selAll.copySelection();
+		await settled();
+		check("copying a multi-line selection keeps the newline", clipboard.join("") === "ab\ncd", JSON.stringify(clipboard));
+
+		const single = mk("abc");
+		single.handleInput(UP + DOWN);
+		check("Up/Down do nothing while the value is single-line (no regression)", caret(single) === 3 && single.getValue() === "abc", String(caret(single)));
+
+		const theme = { fg: (_c: string, t: string) => t };
+		const answers: DialogAnswer[] = [];
+		const d = createSpellcheckInputDialog(theme, "Your answer", "type…", (x) => answers.push(x), {});
+		d.handleInput("one");
+		d.handleInput(SHIFT_ENTER);
+		d.handleInput("two");
+		check("a shift+enter inside the dialog does NOT submit", answers.length === 0, JSON.stringify(answers));
+		check("the dialog hint advertises shift+enter newline", d.render(90).join("\n").includes("shift+enter"), d.render(90).join("\n"));
+		d.handleInput("\r");
+		check("plain Enter still submits the whole multi-line answer", answers.length === 1 && answers[0]!.text === "one\ntwo", JSON.stringify(answers));
+
+		const d2 = createSpellcheckInputDialog(theme, "Your answer", "type…", (x) => answers.push(x), { draft: "line1\nline2" });
+		const d2in = (d2 as unknown as { input: SelectingInput }).input;
+		check("a draft with newlines is restored verbatim", d2in.getValue() === "line1\nline2", JSON.stringify(d2in.getValue()));
+		check("and it renders below the first line", d2.render(60).join("\n").includes("line2"));
+	}
+
 	console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
 	process.exit(failures === 0 ? 0 : 1);
 }

@@ -430,6 +430,10 @@ no post-enter confirmation: the text is sent exactly as typed.
   you typed kept as a draft (change your mind without losing anything, then pick a preset),
   `ctrl+c` cancels the question outright. In the option list itself `enter` picks and
   `esc`/`ctrl+c` dismiss. In non-TUI modes (rpc/print) type `!back` or `!cancel` instead.
+- **Multi-line answers (#26):** `shift+enter` (or `ctrl+j`) inserts a line break — `enter` alone still
+  submits. Pasted blocks keep their line breaks, and a draft you `esc` back to keeps them too, so a
+  multi-paragraph answer no longer collapses into one line. `up`/`down` move between lines, `home`/`end`
+  go to the start/end of the *current* line.
 - **Read the plan without losing the question** (#47): when a plan is in play, the list carries a
   `📋 Read the current plan` row. It opens the plan in the read-only overlay — the same screen
   `/plan view` uses — and `esc` puts you back in front of the same question, draft intact. It is not an

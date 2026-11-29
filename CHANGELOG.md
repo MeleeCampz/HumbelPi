@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.2 — 2026-11-29
+
+### Multi-line answers in the free-text dialogs (#26)
+
+- **The `ask_user` "Other" box and the plan-feedback box now take line breaks.** They were built on
+  pi-tui's single-line `Input`, which has no newline binding at all — so `shift+enter` was swallowed
+  (or, under kitty, inserted as text) and pressing `enter` submitted. Worse, `Input.handlePaste()`
+  *deletes* every `\n`, so a pasted multi-line answer — and a draft restored through the same path after
+  `esc` — collapsed into one line.
+- **`shift+enter` / `ctrl+j` insert a newline** (pi's own `tui.input.newLine` convention, the same keys
+  the main editor uses); `enter` alone still submits, `esc` still returns to the option list with the
+  draft, `ctrl+c` still cancels (`#3`). `up`/`down` move between lines, `home`/`end` are scoped to the
+  current line, `backspace` at a line start joins the two lines.
+- **Single-line values stay byte-for-byte unchanged**: `extensions/lib/dialog-input.ts` still routes them
+  through pi-tui's own renderer, so nothing about the old box moved. Once the value holds a line break it
+  renders one row per line (per-line horizontal scroll, fake cursor on the caret row) and paints a
+  selection across rows with the same scroll-aware column math.
+- Tests: `tools/test-dialog-select.ts` section 14 (22 checks) — newline insertion, bracketed-paste and
+  draft preservation, vertical and line-edge movement, cross-line selection and copy, dialog submit, hint
+  line. `tsc` clean, all 13 suites green.
+
 ## 0.4.1 — 2026-11-29
 
 ### Ask user: read the plan while the question is up (#47)

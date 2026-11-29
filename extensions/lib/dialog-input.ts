@@ -16,7 +16,7 @@
  * every byte string is asserted in tools/test-dialog-select.ts section 1.
  */
 
-import { Container, CURSOR_MARKER, Input, Spacer, Text, matchesKey, visibleWidth, type Focusable } from "@earendil-works/pi-tui";
+import { Container, CURSOR_MARKER, Input, Spacer, Text, getKeybindings, matchesKey, renderFakeCursor, sliceByColumn, visibleWidth, type Focusable } from "@earendil-works/pi-tui";
 import { highlightLine, SELECTION_OFF, SELECTION_ON, styleColumnRange, truncateAnsi } from "./ansi-style";
 import { isCopyKey, isCtrlC, isEditingKey, isSelectAllKey, matchShiftMove, plainMoveEdge, selectionEnabled } from "./shift-moves";
 import type { DialogAnswer } from "./ask-loop";
@@ -161,6 +161,9 @@ export { SELECTION_OFF, SELECTION_ON };
 /** Instance numbering for the press-test diagnostics (see the key log in SelectingInput.handleInput). */
 let nextInputId = 1;
 
+/** Grapheme segmentation for caret placement (same granularity pi-tui's own Input uses). */
+const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
 export class SelectingInput extends SpellInput {
 	/** Instance number: several inputs can be alive, and the key log has to say which one saw the key. */
 	readonly dbgId = nextInputId++;
@@ -169,6 +172,10 @@ export class SelectingInput extends SpellInput {
 	private selEnd: number | null = null;
 	/** Mirror of Input's bracketed-paste state: while pasting, NOTHING is selection logic. */
 	private inPaste = false;
+	/** Bytes buffered for a bracketed paste that spans several handleInput calls. */
+	private pasteBuf = "";
+	/** Per-row metadata from the last multiline render, for the selection painter. */
+	private multiMeta: Array<{ lineIdx: number; startChar: number; visWidth: number; prefixW: number }> = [];
 	/** "copied 7 chars" — set by a copy key, cleared by the NEXT key (see copySelection). */
 	private copyNote: string | null = null;
 
@@ -293,6 +300,187 @@ export class SelectingInput extends SpellInput {
 	 */
 	clearCopyStatus(): void { this.copyNote = null; }
 
+	// ── Multi-line answer box (backlog #26) ──────────────────────────────
+	//
+	// WHY A MULTI-LINE MODE ON TOP OF Input, rather than pi-tui's Editor: the dialog box is a
+	// single Component fed real bytes in unit tests, and Input already owns caret math, undo, kill
+	// ring and horizontal scroll. What Input does NOT have is a way to put a line break into its
+	// value or to move UP/DOWN between lines — shift+enter/ctrl+j are unbound, so they were either
+	// swallowed or (with kitty) inserted as text, and the whole answer stayed one long line. This
+	// keeps the flat `value` (newlines are ordinary characters) and adds exactly three things:
+	// a newline key, line-aware Up/Down/Home/End, and a per-line render. Single-line values keep
+	// going through Input's own render() byte-for-byte, so nothing about the old box changes.
+
+	/** Is this key pi's `tui.input.newLine` (shift+enter / ctrl+j)? Mirrors Editor's own list of
+	 *  wire forms so the dialog and the main editor agree about what a newline key is. */
+	isNewlineKey(data: string): boolean {
+		try { if (getKeybindings().matches(data, "tui.input.newLine")) return true; } catch { /* no keybindings table */ }
+		return (data.charCodeAt(0) === 10 && data.length > 1)
+			|| data === "\x1b\r"
+			|| data === "\x1b[13;2~"
+			|| data === "\x1b[13;2u"
+			|| (data.length > 1 && data.includes("\x1b") && data.includes("\r"))
+			|| (data === "\n" && data.length === 1);
+	}
+
+	/** Does the current value contain a line break (i.e. is the multi-line path live)? */
+	hasNewlines(): boolean { return this.getValue().includes("\n"); }
+
+	/** Flat caret offset → { line, col } in the value's own line model. */
+	private lineColOf(offset: number): { line: number; col: number } {
+		const v = this.getValue();
+		let line = 0;
+		let col = 0;
+		for (let i = 0; i < offset && i < v.length; i++) {
+			if (v[i] === "\n") { line++; col = 0; } else col++;
+		}
+		return { line, col };
+	}
+
+	/** { line, col } → flat caret offset, clamped into the value. */
+	private offsetOf(line: number, col: number): number {
+		const parts = this.getValue().split("\n");
+		const l = Math.max(0, Math.min(line, parts.length - 1));
+		let off = 0;
+		for (let i = 0; i < l; i++) off += parts[i]!.length + 1;
+		return off + Math.max(0, Math.min(col, parts[l]!.length));
+	}
+
+	/** Insert a line break at the caret (undo snapshot first, caret lands after it). */
+	private insertNewline(): void {
+		const it = inputInternals(this);
+		if (!it) return;
+		it.pushUndo?.();
+		const at = it.cursor;
+		const v = this.getValue();
+		this.setValue(v.slice(0, at) + "\n" + v.slice(at));
+		it.cursor = at + 1;
+	}
+
+	/** Insert pasted text at the caret, PRESERVING its line breaks (stock Input strips every \n). */
+	private insertPasted(text: string): void {
+		const it = inputInternals(this);
+		if (!it) return;
+		this.clearSelection();
+		it.pushUndo?.();
+		const clean = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\t/g, "    ");
+		const at = it.cursor;
+		const v = this.getValue();
+		this.setValue(v.slice(0, at) + clean + v.slice(at));
+		it.cursor = at + clean.length;
+	}
+
+	/** Move the caret one line up/down, keeping the column when the target line is long enough. */
+	private moveVertical(delta: number): void {
+		const it = inputInternals(this);
+		if (!it) return;
+		const { line, col } = this.lineColOf(it.cursor);
+		const parts = this.getValue().split("\n");
+		const target = Math.max(0, Math.min(parts.length - 1, line + delta));
+		it.cursor = this.offsetOf(target, col);
+	}
+
+	/** Move the caret to the start/end of the line it is on (not the whole value). */
+	private moveLineEdge(edge: "start" | "end"): void {
+		const it = inputInternals(this);
+		if (!it) return;
+		const { line } = this.lineColOf(it.cursor);
+		it.cursor = edge === "start" ? this.offsetOf(line, 0) : this.offsetOf(line, Number.MAX_SAFE_INTEGER);
+	}
+
+	/** Char index at (or after) a visible column in a line — grapheme- and wide-char-safe. */
+	private charAtColumn(text: string, col: number): number {
+		let c = 0;
+		for (const seg of segmenter.segment(text)) {
+			if (c >= col) return seg.index;
+			c += visibleWidth(seg.segment);
+		}
+		return text.length;
+	}
+
+	/**
+	 * Render one row per logical line, mirroring Input's own horizontal-scroll + fake-cursor math
+	 * per line. The caret line scrolls to keep the caret in view; other lines are shown from column
+	 * 0 (an unfocused line has no caret to keep on screen).
+	 */
+	private renderMultiline(width: number): string[] {
+		const it = inputInternals(this);
+		const value = this.getValue();
+		const parts = value.split("\n");
+		const rows: string[] = [];
+		this.multiMeta = [];
+		const prompt = it?.prompt ?? "> ";
+		const promptW = visibleWidth(prompt);
+		const avail = Math.max(1, width - promptW);
+		const { line: caretLine, col: caretCol } = this.lineColOf(it?.cursor ?? value.length);
+		for (let i = 0; i < parts.length; i++) {
+			const lineText = parts[i]!;
+			const prefix = i === 0 ? prompt : " ".repeat(promptW);
+			const isCaret = i === caretLine;
+			const total = visibleWidth(lineText);
+			let visibleText = "";
+			let cursorDisplay = 0;
+			let startCol = 0;
+			if (!isCaret) {
+				visibleText = total <= avail ? lineText : sliceByColumn(lineText, 0, avail, true);
+			} else if (total < avail) {
+				visibleText = lineText;
+				cursorDisplay = caretCol;
+			} else {
+				const caretColW = visibleWidth(lineText.slice(0, caretCol));
+				const scrollWidth = caretColW >= total ? avail - 1 : avail;
+				if (scrollWidth > 0) {
+					const half = Math.floor(scrollWidth / 2);
+					if (caretColW < half) startCol = 0;
+					else if (caretColW > total - half) startCol = Math.max(0, total - scrollWidth);
+					else startCol = Math.max(0, caretColW - half);
+					visibleText = sliceByColumn(lineText, startCol, scrollWidth, true);
+					const beforeCursor = sliceByColumn(lineText, startCol, Math.max(0, caretColW - startCol), true);
+					cursorDisplay = beforeCursor.length;
+				}
+			}
+			this.multiMeta.push({ lineIdx: i, startChar: this.charAtColumn(lineText, startCol), visWidth: visibleWidth(visibleText), prefixW: promptW });
+			if (isCaret) {
+				const seg = [...segmenter.segment(visibleText.slice(cursorDisplay))];
+				const atCursor = seg[0]?.segment ?? " ";
+				const before = visibleText.slice(0, cursorDisplay);
+				const after = visibleText.slice(cursorDisplay + atCursor.length);
+				const marker = this.focused ? CURSOR_MARKER : "";
+				const withCursor = before + marker + renderFakeCursor(atCursor) + after;
+				rows.push(prefix + withCursor + " ".repeat(Math.max(0, avail - visibleWidth(withCursor))));
+			} else {
+				rows.push(prefix + visibleText + " ".repeat(Math.max(0, avail - visibleWidth(visibleText))));
+			}
+		}
+		const p = paintSeam();
+		if (p && p.enabled()) {
+			const bad = p.badWords(value);
+			if (bad.size > 0) for (let i = 0; i < rows.length; i++) rows[i] = highlightLine(rows[i]!, bad);
+		}
+		return rows;
+	}
+
+	/** Map a value-offset selection onto the rendered multiline rows (scroll-aware). */
+	private paintSelectionMultiline(rows: string[], rng: { s: number; e: number }): void {
+		const lineTexts = this.getValue().split("\n");
+		const sPos = this.lineColOf(rng.s);
+		const ePos = this.lineColOf(rng.e);
+		for (let r = 0; r < rows.length && r < this.multiMeta.length; r++) {
+			const meta = this.multiMeta[r]!;
+			if (meta.lineIdx < sPos.line || meta.lineIdx > ePos.line) continue;
+			const lineText = lineTexts[meta.lineIdx] ?? "";
+			const cs = meta.lineIdx === sPos.line ? sPos.col : 0;
+			const ce = meta.lineIdx === ePos.line ? ePos.col : lineText.length;
+			if (ce <= cs) continue;
+			const rawStart = cs <= meta.startChar ? 0 : visibleWidth(lineText.slice(meta.startChar, cs));
+			const rawEnd = ce <= meta.startChar ? 0 : visibleWidth(lineText.slice(meta.startChar, ce));
+			const colStart = Math.max(0, Math.min(rawStart, meta.visWidth));
+			const colEnd = Math.max(0, Math.min(rawEnd, meta.visWidth));
+			if (colEnd <= colStart) continue;
+			rows[r] = styleColumnRange(rows[r]!, meta.prefixW + colStart, meta.prefixW + colEnd, SELECTION_ON, SELECTION_OFF);
+		}
+	}
+
 	override setValue(value: string): void {
 		super.setValue(value);
 		this.clearSelection(); // programmatic replace — the endpoints may now point anywhere
@@ -322,21 +510,93 @@ export class SelectingInput extends SpellInput {
 			});
 			if (log.length > 240) log.shift();
 		} catch { /* diagnostics never break the input */ }
-		if (data.includes("\x1b[200~")) this.inPaste = true;
-		const pasteStart = data.includes("\x1b[200~");
-		const pasteChunk = this.inPaste;
-		if (data.includes("\x1b[201~")) this.inPaste = false;
-		if (pasteChunk) {
+		// ── Bracketed paste, handled here instead of by Input.handlePaste. Stock Input runs the pasted
+		//    block through `cleanText = pastedText.replace(/\r\n/g,"").replace(/\r/g,"").replace(/\n/g,"")` —
+		//    it DELETES every line break, which is one half of the #26 report (a multi-line answer, or a
+		//    draft restored through this same path after Esc, collapsed into one line). Newlines are kept.
+		if (this.inPaste) {
+			this.pasteBuf += data;
+			const end = this.pasteBuf.indexOf("\x1b[201~");
+			if (end !== -1) {
+				const content = this.pasteBuf.slice(0, end);
+				const rest = this.pasteBuf.slice(end + 6);
+				this.pasteBuf = "";
+				this.inPaste = false;
+				this.insertPasted(content);
+				if (rest) this.handleInput(rest);
+			}
+			return;
+		}
+		const pasteAt = data.indexOf("\x1b[200~");
+		if (pasteAt !== -1) {
 			// Paste is not selection territory in EITHER direction: a multi-chunk paste must not be
 			// read as "typing replaces the selection" (that would delete user text one chunk at a
 			// time), and the endpoints would now point at text that no longer exists where they think
 			// it does. So the selection is dropped and the paste lands at the caret like any paste.
 			// Dropping is the recoverable direction: an extra insertion is fixable, deleting the wrong
 			// range silently is not.
-			if (pasteStart) this.clearSelection();
-			super.handleInput(data);
+			this.clearSelection();
+			this.inPaste = true;
+			this.pasteBuf = data.slice(pasteAt + 6);
+			const end = this.pasteBuf.indexOf("\x1b[201~");
+			if (end !== -1) {
+				const content = this.pasteBuf.slice(0, end);
+				const rest = this.pasteBuf.slice(end + 6);
+				this.pasteBuf = "";
+				this.inPaste = false;
+				this.insertPasted(content);
+				if (rest) this.handleInput(rest);
+			}
 			return;
 		}
+
+		// ── Newline keys (pi's tui.input.newLine: shift+enter / ctrl+j). They INSERT a line break;
+		//    Enter itself is the dialog's submit key and never reaches this method.
+		if (this.isNewlineKey(data)) {
+			if (this.active() && this.hasSelection()) this.deleteSelection();
+			this.insertNewline();
+			return;
+		}
+
+		// ── Line-aware movement, only meaningful once the value has line breaks. pi's single-line
+		//    Input has no Up/Down binding, and its Home/End jump to the ends of the WHOLE value.
+		if (this.hasNewlines()) {
+			const it0 = inputInternals(this);
+			const shiftSeq = matchShiftMove(data);
+			if (shiftSeq !== null && it0) {
+				if (this.active() && this.selStart === null) this.selStart = it0.cursor;
+				if (matchesKey(data, "shift+up")) this.moveVertical(-1);
+				else if (matchesKey(data, "shift+down")) this.moveVertical(1);
+				else if (matchesKey(data, "shift+home")) this.moveLineEdge("start");
+				else if (matchesKey(data, "shift+end")) this.moveLineEdge("end");
+				else super.handleInput(shiftSeq); // left/right canonical still works unchanged
+				if (this.active() && this.selStart !== null) this.selEnd = it0.cursor;
+				return;
+			}
+			if (matchesKey(data, "up") || matchesKey(data, "down")) {
+				const dir = matchesKey(data, "up") ? -1 : 1;
+				if (this.active() && this.hasSelection()) {
+					const rng = this.normRange()!;
+					this.clearSelection();
+					if (it0) it0.cursor = dir < 0 ? rng.s : rng.e;
+					return;
+				}
+				this.moveVertical(dir);
+				return;
+			}
+			if (matchesKey(data, "home") || matchesKey(data, "end")) {
+				const edge = matchesKey(data, "home") ? "start" : "end";
+				if (this.active() && this.hasSelection()) {
+					const rng = this.normRange()!;
+					this.clearSelection();
+					if (it0) it0.cursor = edge === "start" ? rng.s : rng.e;
+					return;
+				}
+				this.moveLineEdge(edge);
+				return;
+			}
+		}
+
 		if (!this.active()) {
 			super.handleInput(data);
 			return;
@@ -385,7 +645,7 @@ export class SelectingInput extends SpellInput {
 		// exactly as it did before this feature (Enter submit, Esc back, Ctrl+W clear, word jumps…).
 		if (this.hasSelection()) {
 			const rng = this.normRange()!;
-			const edge = plainMoveEdge(data, { multiline: false }); // Input has no line movement
+			const edge = plainMoveEdge(data, { multiline: this.hasNewlines() }); // Input has no line movement unless the value has lines
 			this.clearSelection();
 			if (edge) {
 				const it = inputInternals(this);
@@ -398,6 +658,14 @@ export class SelectingInput extends SpellInput {
 	}
 
 	override render(width: number): string[] {
+		// Single-line values keep Input's own renderer byte-for-byte (the pre-#26 box is unchanged).
+		// Once the value holds a line break, render one row per line and paint the selection per row.
+		if (this.getValue().includes("\n")) {
+			const rows = this.renderMultiline(width);
+			const rng = this.active() ? this.normRange() : null;
+			if (rng) this.paintSelectionMultiline(rows, rng);
+			return rows;
+		}
 		const lines = super.render(width); // Input layout + spellcheck highlight
 		const rng = this.active() ? this.normRange() : null;
 		if (!rng || lines.length === 0) return lines;
@@ -441,6 +709,7 @@ export class SelectingInput extends SpellInput {
  *
  * Keys (HumbelPi #3 / the ask_user "Other" door):
  *   Enter   submit what is typed
+ *   Shift+Enter / Ctrl+J  insert a line break (multi-line answer, #26) — Enter alone still submits
  *   Esc     go BACK to whatever preceded this dialog (the option list), carrying the text
  *           so the draft is not lost — this is what used to be a one-way cancel
  *   Ctrl+C  cancel the whole question
@@ -492,13 +761,15 @@ class SpellcheckInputDialog extends Container implements Focusable {
 		const selHint = selectionEnabled()
 			? `  ${this.theme.fg("dim", "shift+arrows")} ${this.theme.fg("muted", "select")}  ${this.theme.fg("dim", "ctrl+a")} ${this.theme.fg("muted", "all")}  ${this.theme.fg("dim", "ctrl+c")} ${this.theme.fg("muted", "copy")}`
 			: "";
-		this.addChild(new Text(`${this.theme.fg("dim", submitLabel())} ${this.theme.fg("muted", "submit")}  ${this.theme.fg("dim", "esc")} ${this.theme.fg("muted", backLabel)}  ${this.theme.fg("dim", "ctrl+c")} ${this.theme.fg("muted", "cancel")}${selHint}`, 1, 0));
+		this.addChild(new Text(`${this.theme.fg("dim", submitLabel())} ${this.theme.fg("muted", "submit")}  ${this.theme.fg("dim", "shift+enter")} ${this.theme.fg("muted", "newline")}  ${this.theme.fg("dim", "esc")} ${this.theme.fg("muted", backLabel)}  ${this.theme.fg("dim", "ctrl+c")} ${this.theme.fg("muted", "cancel")}${selHint}`, 1, 0));
 		this.addChild(new Spacer(1));
 	}
 
 	handleInput(data: string): void {
 		this.input.clearCopyStatus(); // one clear per key, at the dialog's single dispatch point
-		if (matchesKey(data, "enter") || data === "\n") { this.done({ text: this.input.getValue(), back: false }); return; }
+		// #26: shift+enter / ctrl+j belong to the input (insert a line break), never to the submit path.
+		if (this.input.isNewlineKey(data)) { this.input.handleInput(data); return; }
+		if (matchesKey(data, "enter") || data === "\r") { this.done({ text: this.input.getValue(), back: false }); return; }
 		// Esc = back to the option list, draft included (a selection goes with the draft: the text
 		// is restored whole, and #3's "never lose what was typed" rule outranks clearing a range).
 		if (matchesKey(data, "escape")) { this.done({ text: this.input.getValue(), back: true }); return; }
