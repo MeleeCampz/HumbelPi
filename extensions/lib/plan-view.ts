@@ -24,7 +24,7 @@
  * the extension graph. `theme` and the state host enter as parameters.
  */
 
-import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, Markdown, type Component, type Focusable, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, Markdown, type Component, type Focusable, type MarkdownTheme, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { SelectingInput } from "./dialog-input";
 import {
 	STATUS_COLOR,
@@ -191,8 +191,12 @@ const EMPTY_PROGRESS: PlanProgress = { total: 0, done: 0, open: 0, doing: 0, dro
 
 /** What the overlay is, typed the way its callers use it: pi's Component has handleInput optional
  * (components may be display-only), but this one always handles keys — a host should not have to
- * write `?.` around every keystroke it forwards. */
-export type PlanEditorComponent = Component & Focusable & { handleInput(data: string): void };
+ * write `?.` around every keystroke it forwards. `handleMouse` is required for the same reason: the
+ * wheel over this panel is ours to scroll, not the transcript's. */
+export type PlanEditorComponent = Component & Focusable & {
+	handleInput(data: string): void;
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+};
 
 export function createPlanEditor(
 	host: PlanEditorHost,
@@ -520,6 +524,22 @@ export function createPlanEditor(
 		// input and focus").
 		get focused() { return focused; },
 		set focused(value: boolean) { focused = value; if (draft) draft.focused = value; },
+
+		// ── the mouse wheel ───────────────────────────────────────────────────────
+		// pi's fullscreen TUI normalizes wheel reports and routes them to the component under the
+		// pointer (docs/tui.md, "Handle mouse input"); an UNHANDLED wheel falls through to the
+		// transcript ScrollView, so before this handler existed, wheeling over /plan scrolled the chat
+		// behind the panel — the panel itself did nothing. pi's own list components answer a wheel the
+		// same way (pi-tui SelectList / SettingsList): one row per event, following the SIGN of
+		// wheelDelta, not its magnitude. Moving the cursor IS scrolling this panel: the window already
+		// re-anchors on the cursor, so the row you wheel to is the row you can then edit.
+		handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+			if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+			move(event.wheelDelta < 0 ? -1 : 1);
+			// Always handled, even at a section boundary: the wheel belongs to the panel while the pointer
+			// is over it, so the transcript must not also scroll underneath (pi's lists make the same call).
+			return { handled: true, render: true };
+		},
 
 		handleInput(data: string): void {
 			if (matchesKey(data, "escape")) {

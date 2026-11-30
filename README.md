@@ -289,7 +289,11 @@ and is edited by both sides without leaving the TUI.
   aliases), `Tab` section
   (Steps → Brief → Decisions → Constraints → Open questions), `e`/⏎ edit a row, `a` add, `x` cycle
   status, `[` `]` reorder, `D` drop (and `D` again to remove — one stray keystroke never erases a row),
-  `w` wraps or compacts long rows, `esc` closes. A key that means nothing here says so, and the message
+  `w` wraps or compacts long rows, `esc` closes. **The mouse wheel scrolls it too** — one row per notch,
+  following the sign of the wheel event, exactly like pi's own lists (`SelectList`, `SettingsList`): the
+  cursor moves to the row you wheel to and the window follows it, so scrolling and editing stay on the same
+  row. While the pointer is over the panel the wheel is the panel's, so the chat transcript behind it does
+  not move. A key that means nothing here says so, and the message
   names the keys that do. Every
   keystroke commits immediately as an operation against the session state, so the agent's `plan_doc`
   calls and your hand edits cannot overwrite each other; when the overlay closes, the model is told

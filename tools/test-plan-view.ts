@@ -6,6 +6,7 @@
  *
  * Run: npx -y tsx tools/test-plan-view.ts
  */
+import { Container } from "@earendil-works/pi-tui";
 import { applyPlanOp, newPlanDoc, type PlanDoc, type PlanOp } from "../extensions/lib/plan-doc";
 import { createPlanEditor, planPlainLines, briefBlocksOf, type BriefBlock, type PlanEditorClose, type PlanSection } from "../extensions/lib/plan-view";
 
@@ -29,6 +30,11 @@ const KEYS = {
 	up: "\x1b[A", down: "\x1b[B", left: "\x1b[D", right: "\x1b[C",
 	enter: "\r", esc: "\x1b", tab: "\t", pgup: "\x1b[5~", pgdn: "\x1b[6~",
 };
+/** A normalized wheel event in the shape pi's fullscreen TUI dispatches (tui.d.ts, TuiMouseEvent). */
+const wheel = (dir: -1 | 1) => ({
+	type: "wheel" as const, button: "none" as const, x: 0, y: 0, screenX: 0, screenY: 0,
+	width: WIDTH, height: ROWS, shift: false, alt: false, ctrl: false, wheelDelta: dir,
+});
 const type = (s: string) => `\x1b[200~${s}\x1b[201~`; // bracketed paste = the real paste path
 
 interface Fake {
@@ -756,6 +762,85 @@ void (() => {
 	check("without the flag the overlay is still the normal editor", live.text()[0].includes("console plan —"), live.text()[0]);
 	live.c.handleInput("x");
 	check("and keys that were refused in the viewer still work here", live.f.ops.length === 1, JSON.stringify(live.f.ops));
+}
+
+// ── 16. the mouse wheel scrolls the panel (the /plan view report: "i can only use keys") ──
+// pi's fullscreen TUI routes an UNHANDLED wheel to the transcript ScrollView, so a panel that does not
+// answer it scrolls the chat BEHIND it. The panel answers it pi's own lists' way (SelectList /
+// SettingsList): one cursor row per event, the sign of wheelDelta, not its magnitude.
+{
+	let d = newPlanDoc({ title: "Wheel", task: "scroll it" });
+	for (let i = 1; i <= 9; i++) d = applyPlanOp(d, { action: "add", text: `step ${i}` }).doc;
+	const v = fresh(d);
+	const cursorId = (): number | null => {
+		const row = v.text().find((x) => x.includes("❯"));
+		const m = row?.match(/#(\d+)/);
+		return m ? Number(m[1]) : null;
+	};
+
+	check("the panel answers mouse events", typeof v.c.handleMouse === "function");
+	check("the cursor starts on the first step", cursorId() === 1, JSON.stringify(v.text().slice(0, 8)));
+
+	// The host seam: pi mounts an extension dialog in its editor slot, which is a `Container` (the same
+	// class, from the same package — interactive-mode.ts `editorContainer = new Container()`). A handler
+	// that exists but is never reached is the exact failure the PageUp/PageDown report was about, so the
+	// forwarding chain is asserted here rather than assumed.
+	{
+		const host = new Container();
+		host.addChild(v.c);
+		const height = host.render(WIDTH).length;
+		const forwarded = host.handleMouse({ ...wheel(1), width: WIDTH, height, y: 0 });
+		check("pi's editor-slot Container forwards the wheel to the panel", forwarded?.handled === true, JSON.stringify(forwarded));
+		check("and the cursor moved through it", cursorId() === 2, JSON.stringify(v.text()));
+		v.c.handleInput("g"); // back to the top for the checks that follow
+	}
+	const handled = v.c.handleMouse(wheel(1));
+	check("a wheel down is handled by the panel", handled?.handled === true, JSON.stringify(handled));
+	check("and moves the cursor down exactly one step", cursorId() === 2, JSON.stringify(v.text()));
+	v.c.handleMouse(wheel(-1));
+	check("a wheel up moves it back", cursorId() === 1, JSON.stringify(v.text()));
+
+	const atTop = JSON.stringify(v.text());
+	check("wheeling up at the top is still handled (the transcript must not scroll behind)", v.c.handleMouse(wheel(-1))?.handled === true);
+	check("…and the cursor stays clamped on the first step", cursorId() === 1 && JSON.stringify(v.text()) === atTop, JSON.stringify(v.text()));
+	// A fast spin is many events, one row each: the panel arrives at the last step and stops there.
+	for (let i = 0; i < 30; i++) v.c.handleMouse(wheel(1));
+	check("a long spin clamps at the last step", cursorId() === 9, JSON.stringify(v.text()));
+	check("mouse navigation never writes an op", v.f.ops.length === 0, JSON.stringify(v.f.ops));
+
+	// Non-wheel events (hover, click, drag) are not the panel's to eat — they must fall through.
+	check("a hover is not handled by the panel", v.c.handleMouse({ ...wheel(1), type: "move", wheelDelta: undefined }) === undefined);
+	check("a wheel with no delta is not handled", v.c.handleMouse({ ...wheel(1), wheelDelta: 0 }) === undefined);
+
+	// The brief is the long document the report was about: the wheel moves its LINE cursor, exactly like ↑↓.
+	const brief = Array.from({ length: 40 }, (_, i) => `brief line ${i + 1}`).join("\n");
+	const bd = applyPlanOp(newPlanDoc({ title: "Wheel brief", task: "read it" }), { action: "brief", text: brief }).doc;
+	const br = fresh(bd, { section: "brief" });
+	const lineNo = (): number | null => {
+		const row = br.text().find((x) => x.includes("❯"));
+		const m = row?.match(/line (\d+)\//);
+		return m ? Number(m[1]) : null;
+	};
+	check("the brief starts on line 1", lineNo() === 1, JSON.stringify(br.text().slice(2, 6)));
+	br.c.handleMouse(wheel(1));
+	check("a wheel down moves the brief cursor one line", lineNo() === 2, JSON.stringify(br.text().slice(2, 6)));
+	br.c.handleMouse(wheel(1));
+	check("the ruler follows the wheel", lineNo() === 3, JSON.stringify(br.text().slice(2, 6)));
+	br.c.handleMouse(wheel(-1));
+	check("and back up", lineNo() === 2, JSON.stringify(br.text().slice(2, 6)));
+
+	// A read-only viewer exists to be READ, so the wheel is navigation, not a mutation — it works and
+	// still writes nothing.
+	const ro = fresh(bd, { section: "brief", readOnly: true });
+	const roLine = () => {
+		const row = ro.text().find((x) => x.includes("❯"));
+		const m = row?.match(/line (\d+)\//);
+		return m ? Number(m[1]) : null;
+	};
+	const before = roLine();
+	ro.c.handleMouse(wheel(1));
+	check("a read-only viewer still scrolls with the wheel", roLine() === (before ?? 0) + 1, `${before} -> ${roLine()}`);
+	check("and scrolling it wrote nothing", ro.f.ops.length === 0, JSON.stringify(ro.f.ops));
 }
 
 console.log(failures === 0 ? `ALL PASS (${checks} checks)` : `\n${failures} of ${checks} FAILED`);
