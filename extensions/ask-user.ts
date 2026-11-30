@@ -19,6 +19,9 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { askWithOther, BACK_LITERAL, CANCEL_LITERAL } from "./lib/ask-flow";
 import type { AskInterlude } from "./lib/ask-loop";
 import { planSeam } from "./lib/plan-seam";
+// #1: pi's selector does not scroll its question, so a long question can push this dialog's own options
+// off screen. fitPlainQuestion clips it to the terminal (and leaves a question that already fits alone).
+import { fitPlainQuestion } from "./lib/dialog-fit";
 
 const OTHER = "Other — I'll type my own answer";
 
@@ -112,7 +115,11 @@ export default function (pi: ExtensionAPI) {
 			const outcome = await askWithOther(
 				ctx,
 				{
-					question: params.question,
+					question: fitPlainQuestion(params.question, {
+						rows: process.stdout?.rows || 24,
+						columns: process.stdout?.columns || 80,
+						optionCount: params.options.length + interludes.length + 1, // + "Other"
+					}),
 					options: params.options,
 					otherLabel: OTHER,
 					answerTitle: "Your answer",

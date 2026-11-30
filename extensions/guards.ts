@@ -148,6 +148,9 @@ import {
 	type PlanStyle,
 } from "./lib/plan-doc";
 import { createPlanEditor, planPlainLines, type PlanEditorClose, type PlanEditorTheme, type PlanSection } from "./lib/plan-view";
+// #1: the approval dialog's question must fit the terminal — pi's selector scrolls its option list but
+// NOT its title, so a preview taller than the screen pushes the outcome rows (👀 included) off the bottom.
+import { consoleApprovalQuestion, fileApprovalQuestion } from "./lib/dialog-fit";
 // #23: retired plans are also written to <cwd>/.pi/plans/ as markdown, so a permanent copy survives
 // the session-state history cap and the 30-day state prune.
 import { archivePlanToDisk } from "./lib/plan-archive";
@@ -614,6 +617,31 @@ function refreshPlanPanel(ctx: ExtensionContext): void {
 			}).lines.map((l: string) => (visibleWidth(l) > width ? truncateToWidth(l, width) : l));
 		},
 	}));
+}
+
+/**
+ * #1: hide the live plan panel for as long as a MODAL owns the screen, and give it back afterwards.
+ *
+ * The panel is a sibling of every `ctx.ui.custom` screen and of pi's selector dialogs, so it competes
+ * with them for rows (up to 12) AND it is the same plan the modal already shows — the #15 duplicate.
+ * Suspensions are REF-COUNTED because modals nest: the approval dialog opens the 👀 review, which is
+ * itself a modal. The inner one restores nothing while the outer one is still up; only the outermost
+ * `resume()` re-registers the panel. The returned resume is idempotent, so a caller cannot double-restore.
+ */
+let planPanelSuspensions = 0;
+function suspendPlanPanel(ctx: ExtensionContext): () => void {
+	planPanelSuspensions++;
+	if (planPanelSignature !== "suspended") {
+		ctx.ui.setWidget("plan-panel", undefined);
+		planPanelSignature = "suspended";
+	}
+	let resumed = false;
+	return () => {
+		if (resumed) return;
+		resumed = true;
+		planPanelSuspensions = Math.max(0, planPanelSuspensions - 1);
+		if (planPanelSuspensions === 0) refreshPlanPanel(ctx);
+	};
 }
 
 // ── git push helpers ────────────────────────────────────────────
@@ -1648,13 +1676,9 @@ export default function (pi: ExtensionAPI) {
 		// Backlog #15 (measured in .pi/press raw-t.log): with the overlay open, the panel header, its hint row
 		// and its step rows were painted IN THE SAME FRAME as the overlay's own rows — the plan was on screen
 		// twice, one above the other. The panel exists to show the plan when you are NOT looking at it; while
-		// you are, it is a duplicate that eats rows the overlay needs. Only VISIBILITY changes: "viewer-open"
-		// is a signature no real plan can produce, so the refreshPlanPanel() below re-registers the panel after
-		// the close even when the document did not change, and nothing about wrap/budget/anchor state is touched.
-		if (planPanelSignature !== "viewer-open") {
-			ctx.ui.setWidget("plan-panel", undefined);
-			planPanelSignature = "viewer-open";
-		}
+		// you are, it is a duplicate that eats rows the overlay needs. #1 turned that into one ref-counted
+		// helper so a NESTED modal (the approval dialog's 👀 review) cannot show or hide it out of turn.
+		const resumePanel = suspendPlanPanel(ctx);
 		const closed = await ctx.ui.custom<PlanEditorClose>(
 			(_tui, theme, _kb, done) => createPlanEditor(
 				{ getDoc: source.getDoc, apply: source.apply, notify: (m) => ctx.ui.notify(m, "info") },
@@ -1672,8 +1696,7 @@ export default function (pi: ExtensionAPI) {
 					...(opts.section ? { section: opts.section } : {}),
 				},
 			),
-		);
-		refreshPlanPanel(ctx);
+		).finally(resumePanel); // even a dialog that throws must hand the panel back
 		return closed ?? null;
 	}
 
@@ -1804,24 +1827,39 @@ export default function (pi: ExtensionAPI) {
 		// outcome strings are untouched, so "only Approve implements" and the press scenarios still hold.
 		let current = doc;
 		const reviewedEdits: string[] = [];
+		// #1: the dialog needs the rows the panel would otherwise take. The question already shows the plan,
+		// so the panel is the same plan twice (the #15 lesson) AND — at up to 12 rows — it competes with the
+		// dialog, which is what pushed the outcome rows off the bottom. Ref-counted, so the 👀 review nested
+		// here can suspend/restore without showing the panel behind the still-open dialog.
+		const resumePanel = suspendPlanPanel(ctx);
 		let outcome: AskOutcome;
-		for (;;) {
-			const p = planProgress(current);
-			const preview = renderPlanText(current, { heading: "PLAN", compact: true, maxSteps: 14 });
-			outcome = await askWithOther(ctx, {
-				question: `📋 Console plan ready — approve?\n\n${summary}\n\n${preview}\n\n${p.total} step(s) total${reviewedEdits.length ? ` · ${reviewedEdits.length} row(s) you changed while reviewing` : ""} — 👀 opens the whole plan (PgUp/PgDn page it, w wraps long rows, e edits one) and returns here.`,
-				options: [PLAN_APPROVE, PLAN_KEEP, PLAN_PAUSE, PLAN_EXIT, PLAN_REVIEW],
-				otherLabel: PLAN_KEEP,
-				answerTitle: "✏️ What should change in the plan?",
-				answerPlaceholder: "e.g. drop step 3, split step 5, use SQLite instead of JSON…",
-				backLabel: "back to Approve / Keep planning / Pause / Exit",
-			});
-			if (!(outcome.kind === "option" && outcome.text === PLAN_REVIEW)) break;
-			const closed = await openConsolePlanViewer(sid, ctx, loadSessionState(sid));
-			if (closed && closed.edits > 0) reviewedEdits.push(...closed.summary);
-			// The review is the CURRENT document, not the one drafted earlier: a user who drops step 3 here
-			// must not be able to approve a plan that still lists it.
-			current = consolePlanOf(loadSessionState(sid)) ?? current;
+		try {
+			for (;;) {
+				// #1: the question is built to FIT the terminal (the preview shrinks, then the summary). pi's
+				// selector does not scroll its title, so a preview that outgrows the screen pushes the outcome
+				// rows — 👀 included — off the bottom. Re-read the size each trip: the dialog can be resized.
+				outcome = await askWithOther(ctx, {
+					question: consoleApprovalQuestion(current, summary, {
+						rows: process.stdout?.rows || 24,
+						columns: process.stdout?.columns || 80,
+						maxPreviewSteps: 14,
+						reviewedCount: reviewedEdits.length,
+					}),
+					options: [PLAN_APPROVE, PLAN_KEEP, PLAN_PAUSE, PLAN_EXIT, PLAN_REVIEW],
+					otherLabel: PLAN_KEEP,
+					answerTitle: "✏️ What should change in the plan?",
+					answerPlaceholder: "e.g. drop step 3, split step 5, use SQLite instead of JSON…",
+					backLabel: "back to Approve / Keep planning / Pause / Exit",
+				});
+				if (!(outcome.kind === "option" && outcome.text === PLAN_REVIEW)) break;
+				const closed = await openConsolePlanViewer(sid, ctx, loadSessionState(sid));
+				if (closed && closed.edits > 0) reviewedEdits.push(...closed.summary);
+				// The review is the CURRENT document, not the one drafted earlier: a user who drops step 3 here
+				// must not be able to approve a plan that still lists it.
+				current = consolePlanOf(loadSessionState(sid)) ?? current;
+			}
+		} finally {
+			resumePanel(); // #1: the live panel comes back once the approval dialog is done (throw or not)
 		}
 		if (outcome.kind === "option" && outcome.text === PLAN_APPROVE) {
 			const saved = updateSessionState(sid, s => { applyPlanTransition(s, "approve"); });
@@ -2033,7 +2071,12 @@ export default function (pi: ExtensionAPI) {
 			let outcome: AskOutcome;
 			for (;;) {
 				outcome = await askWithOther(ctx, {
-					question: `📋 Plan ready — approve?\n\nFile:     ${file}\n\n${params.summary}${file && fs.existsSync(file) ? " — 👀 opens the whole file here and returns to this list." : ""}`,
+					// #1: same fit guarantee as the console dialog — the file's summary is the variable part.
+					question: fileApprovalQuestion(file, params.summary, {
+						rows: process.stdout?.rows || 24,
+						columns: process.stdout?.columns || 80,
+						reviewHint: fs.existsSync(file),
+					}),
 					options: [APPROVE, KEEP, PAUSE, EXIT, PLAN_REVIEW],
 					otherLabel: KEEP,
 					answerTitle: "✏️ What should change in the plan?",

@@ -20,6 +20,8 @@
     "./test-compaction-thinking.ts",
     "./test-plan-doc.ts",
     "./test-plan-view.ts",
+    "./test-dialog-fit.ts",
+    "./test-dialog-chrome.mts",
     "./test-push-guard.ts",
     "./test-web-search.ts",
     "./test-web-fetch.ts"

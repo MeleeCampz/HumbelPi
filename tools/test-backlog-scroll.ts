@@ -107,5 +107,24 @@ function fresh() {
   check("enter picks hovered item", JSON.stringify(result) === "[2]", `got ${JSON.stringify(result)}`);
 }
 
+// ── 7. the mouse wheel moves the cursor like ↑↓/jk (#1) ──
+{
+  const few = items.slice(0, 4);
+  const wheel = (dir: -1 | 1) => ({
+    type: "wheel" as const, button: "none" as const, x: 0, y: 0, screenX: 0, screenY: 0,
+    width: WIDTH, height: ROWS, shift: false, alt: false, ctrl: false, wheelDelta: dir,
+  });
+  const c = createChecklist(few, theme, () => {});
+  const cursorRow = () => c.render(WIDTH).findIndex((l) => strip(l).startsWith("❯"));
+  check("the checklist answers mouse events", typeof c.handleMouse === "function");
+  const first = cursorRow();
+  check("the wheel down is handled by the checklist", c.handleMouse(wheel(1))?.handled === true);
+  check("and moves the cursor down one row", cursorRow() === first + 1, `${first} -> ${cursorRow()}`);
+  c.handleMouse(wheel(-1));
+  check("the wheel up moves it back", cursorRow() === first, `${cursorRow()}`);
+  check("wheeling up at the top is still handled (the transcript must not scroll behind)", c.handleMouse(wheel(-1))?.handled === true);
+  check("a hover is not handled by the checklist", c.handleMouse({ ...wheel(1), type: "move", wheelDelta: undefined }) === undefined);
+}
+
 console.log(failures === 0 ? "\nAll backlog scroll checks passed." : `\n${failures} check(s) FAILED.`);
 process.exit(failures === 0 ? 0 : 1);

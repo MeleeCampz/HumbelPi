@@ -6,3 +6,6 @@ node_modules/
 
 # Vendored copy of the sandbox pi-tui dist, for press-test debugging only (not shipped).
 .pi/press/vendor/
+
+# Stray Windows redirect artifacts (`cmd > nul` writes a file named `nul` on this mount).
+nul

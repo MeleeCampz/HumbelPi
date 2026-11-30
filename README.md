@@ -319,6 +319,12 @@ and is edited by both sides without leaving the TUI.
   named in the implementation instruction when you then approve. Nothing but the exact Approve row
   starts implementation. **File mode has the same 👀 row** (#21) — it opens the pinned markdown in the
   overlay read-only and returns to the same list, so reading the whole plan never costs you the dialog.
+  **The dialog always fits the terminal** (#1): pi's selector scrolls its option list but never its
+  question, so the preview embedded in the question shrinks as the plan grows (then, on a very short
+  terminal, the summary is clipped) and the five outcome rows — `👀` included — stay on screen. While the
+  dialog is up the live panel is hidden (same reason `#15` hides it behind `/plan view`): the question
+  already shows the plan, and the panel's rows are rows the dialog needs. `👀` is where the whole plan is
+  read, wrapped and scrollable (keys, and the mouse wheel).
 - Approving a console plan ends planning mode but keeps the plan **live while it is implemented**: the
   panel stays, each user message carries the remaining steps, and the model marks steps done as it goes
   — so a long implementation cannot drift off the checklist you approved. When the last step is
@@ -360,9 +366,11 @@ and is edited by both sides without leaving the TUI.
 
 - Bare `/backlog` opens the project's task list (`.pi/backlog.md`) as a multi-select
   checklist; `/backlog <idea>` appends a new item.
-- Navigate with ↑↓ / `j` `k`, toggle items with `x` or space, ⏎ confirms the selection,
-  esc cancels. Long items expand inline with `e` or → (word-wrapped full text);
-  several can be open at once.
+- Navigate with ↑↓ / `j` `k` (or the **mouse wheel**), toggle items with `x` or space, ⏎ confirms
+  the selection, esc cancels. Long items expand inline with `e` or → (word-wrapped full text);
+  several can be open at once. The wheel moves the cursor one row per notch — the same convention as
+  pi's own lists and the `/plan view` overlay — so the checklist scrolls under the pointer instead of
+  the chat behind it.
 - After confirming, pick an action for the selected items: **two planning rows** —
   **📝 Plan these — console plan** (the live checklist in the TUI, edited with
   `/plan view`) and **📝 Plan these — plan file** (pinned `.pi/PLAN.md`) — then
@@ -437,7 +445,9 @@ no post-enter confirmation: the text is sent exactly as typed.
 
 - The `ask_user` tool lets the agent check in before making an important assumption:
   it presents a list of concrete options plus a free-text "Other" escape hatch. Your
-  answer comes back as the tool result and the agent proceeds with exactly that.
+  answer comes back as the tool result and the agent proceeds with exactly that. **A question longer
+  than the terminal is clipped to fit** (#1) — pi's selector never scrolls the question, so an
+  oversized one would push the options off the bottom; the clip is marked with `…`.
 - Keys in the answer box: `enter` submits, **`esc` goes back to the option list** with what
   you typed kept as a draft (change your mind without losing anything, then pick a preset),
   `ctrl+c` cancels the question outright. In the option list itself `enter` picks and
@@ -619,6 +629,12 @@ tools/
                      test-plan-view.ts (the overlay editor, driven by keystrokes, incl. the `w`
                      wrap/compact toggle, the Brief section's rendered markdown, its line editor, and
                      the two-press `D` that deletes a Brief line) |
+                     test-dialog-fit.ts (the approval / ask_user question fit: a terminal-size × plan-size
+                     matrix proving chrome + wrapped question + reserve never exceed the terminal, and
+                     what gives way first) |
+                     test-dialog-chrome.mts (renders pi's own ExtensionSelectorComponent and measures its
+                     chrome, so a pi upgrade that changes DIALOG_FRAME_ROWS fails here — .mts because
+                     pi-coding-agent is ESM-only) |
                      test-dialog-select.ts |
                      test-compaction-thinking.ts (57 checks — the hold/restore bookkeeping driven
                      through a fake pi that mirrors pi's real hook ordering: level lowered for the

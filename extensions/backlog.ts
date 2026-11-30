@@ -18,7 +18,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 // #1: session state lives in the shared module (single writer, fresh RMW saves).
 // Importing ./guards only evaluates its top-level constants/functions — the default
 // export factory is NOT invoked, so nothing gets registered twice.
@@ -226,13 +226,22 @@ export function createChecklist(
       }
     },
 
+    // #1: the mouse wheel scrolls the list like ↑↓/jk do — one row per event, the sign of wheelDelta,
+    // the same convention as pi-tui's SelectList/SettingsList and the /plan view overlay. Without this
+    // the panel ignored the wheel and pi scrolled the chat behind it instead.
+    handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+      if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+      cursor = Math.min(totalRows - 1, Math.max(0, cursor + (event.wheelDelta < 0 ? -1 : 1)));
+      return { handled: true, render: true };
+    },
+
     render(width: number): string[] {
       // Static header lines must be truncated too — pi's renderer throws
       // (and the TUI crashes) when ANY line exceeds the terminal width.
       const lines: string[] = [
         theme.fg("dim", truncateToWidth(`📋 Backlog — ${items.length} item(s) · select one or more`, width)),
         theme.fg("dim", truncateToWidth(
-          "↑↓/jk move · x/space select · ← collapse / → expand (e toggles) · ⏎ confirm (or pick hovered item) · esc cancel",
+          "↑↓/jk/wheel move · x/space select · ← collapse / → expand (e toggles) · ⏎ confirm (or pick hovered item) · esc cancel",
           width,
         )),
       ];
