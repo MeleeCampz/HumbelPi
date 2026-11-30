@@ -939,6 +939,17 @@ mirrors pi's real hook ordering, including the case where pi clamps a level the 
 level asked for is not the level held, and a restore that silently never happens is the bug that case
 exists to catch.
 
+## Remote access (SSH + a persistent shell)
+
+The desk machine's SSH login lands in the user console and auto-attaches a native-Windows tmux session,
+so a dropped connection (sleeping laptop, flaky mobile network) leaves the shell — and a running agent —
+alive; reconnecting re-attaches. Full setup and the measured quirks: [docs/ssh-remote.md](docs/ssh-remote.md).
+
+- `ssh box` → tmux session `main` (PowerShell). `pi-remote` starts or re-attaches the agent in session `pi`.
+- Windows OpenSSH gives members of Administrators an **elevated** session and there is no de-elevation,
+  so **never run `pi update` / `npm update -g` over SSH** — update from a local, non-elevated console.
+- Phone (Terminus) works as-is because persistence is server-side: key auth and `xterm-256color`.
+
 ## Troubleshooting
 
 - `pi list` — shows installed packages and where they resolve to.
