@@ -6,10 +6,17 @@
  *   /cam grab [stream] [opts]  pull ONE JPEG snapshot and tell me the path
  *   /cam latest [n]            the n most recent snapshots already on disk (newest first)
  *   /cam watch on|off|status   one frame per exchange he started (never a frame per assistant message)
+ *   /cam warm on|off|status    keep the capture producer hot between looks (~1.3s cold -> ~50ms warm)
  *   /cam set <k>=<v>           stream=… dir=… w=… h=… rotate=… cache=… hosts=a,b user=… pass=…
+ *                              watch_min=… warm=on|off warm_idle=…
  *   /cam help
  *
  * grab options: <stream> [w=1280] [h=720] [rotate=90] [cache=10s]
+ *
+ * Every frame reports its own size (the JPEG SOF marker, not a config guess): /cam latest, /cam grab, the cam
+ * tool's text and details, the screen tool, and camprobe. go2rtc scales a snapshot DOWN and never up, so the
+ * only way to get a 1920x1080 frame is a host that CAPTURES 1920x1080 - `camhost -Cmd Install -Resolution
+ * auto` picks the largest mode the camera really offers, up to FullHD, and refuses one it does not have.
  *
  * Plus the `cam` TOOL (§ below the command): one live frame returned as an image block, so "I looked at
  * him" and "I imagined him" are different observables. Before the tool existed the agent had to grab and
@@ -44,7 +51,7 @@
  * is routed through it.
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { get as httpGetRaw } from "node:http";
 import { isAbsolute, join } from "node:path";
 import { Type } from "typebox";
@@ -79,6 +86,15 @@ const DEFAULTS = {
   // and still long enough to stop the loop a cooldown exists for: an agent that grabs on every round.
   // The screen producer is a ~1 fps snapshot feed, so 3 s also lands just outside one frame interval.
   watch_min: 3,
+  // warm: keep the capture producer RUNNING between looks instead of paying a cold start for every one.
+  // Measured on this host's live service (2026-11-30): a cold grab is 1.10-1.52 s, the same grab with any
+  // consumer already open is 0.046-0.078 s, and cache=10s does not rescue a dead producer (1.07 s). A warm
+  // holder is that throwaway consumer - see the warm block below the frame machinery.
+  warm: false,
+  // How long the holder stays armed after the last arming (a look, or /cam warm on). Session-scoped on
+  // purpose: pi being alive is not a reason to film the room forever, so the window lapses and the LED goes
+  // off. 0 means "warm requested but never held" and is treated as off.
+  warm_idle: 120,
   user: "",
   pass: "",
 };
@@ -220,12 +236,15 @@ function loadConfig(ctx) {
     CAM_CACHE: "cache",
     CAM_WATCH_MIN: "watch_min",
     CAM_WATCH: "watch",
+    CAM_WARM: "warm",
+    CAM_WARM_IDLE: "warm_idle",
   };
   for (const [env, key] of Object.entries(ENV_KEYS)) {
     const v = process.env[env];
     if (v === undefined || v === "") continue;
-    if (["w", "h", "rotate", "watch_min"].includes(key)) cfg[key] = Number(v) || 0;
+    if (["w", "h", "rotate", "watch_min", "warm_idle"].includes(key)) cfg[key] = Number(v) || 0;
     else if (key === "watch") cfg.watch = v === "1" || v.toLowerCase() === "true";
+    else if (key === "warm") cfg.warm = truthy(v);
     else cfg[key] = v;
   }
   if (process.env.CAM_URL) cfg.hosts = [process.env.CAM_URL]; // override, not preference - a forced route must not fall back to a stale list
@@ -377,6 +396,51 @@ function safeStream(stream) {
     .slice(0, 64) || "cam";
 }
 
+const truthy = (v) => ["1", "on", "true", "yes"].includes(String(v ?? "").toLowerCase());
+
+// The frame's real size, read out of the JPEG (the SOF marker) rather than out of a config guess.
+// "Is the camera giving me FullHD?" has to be answerable from a frame, because go2rtc only ever scales a
+// snapshot DOWN: asking for w=1920 of a 1280-wide producer does not create pixels, and a 1280x720 result
+// means the host is CAPTURING 1280x720 whatever -Resolution it was told to write.
+function jpegDims(buf) {
+  if (!buf || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return "";
+  let i = 2;
+  while (i + 9 < buf.length) {
+    if (buf[i] !== 0xff) {
+      i++;
+      continue;
+    }
+    const m = buf[i + 1];
+    // SOF0..SOF15 carry the size; DHT (0xC4), JPG (0xC8) and DAC (0xCC) sit in the same range and do not.
+    if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+      return `${buf.readUInt16BE(i + 7)}x${buf.readUInt16BE(i + 5)}`;
+    }
+    // Standalone markers (TEM, RSTn, SOI, EOI) have no length field to skip over.
+    if (m === 0x01 || m === 0xd8 || m === 0xd9 || (m >= 0xd0 && m <= 0xd7)) {
+      i += 2;
+      continue;
+    }
+    i += 2 + buf.readUInt16BE(i + 2);
+  }
+  return "";
+}
+
+// A header read, not a file read: SOF is near the front even with EXIF in the way, and the frames dir can
+// hold a hundred 300 kB snapshots nobody wants slurped just to list a size.
+function peekDims(path) {
+  let fd = 0;
+  try {
+    fd = openSync(path, "r");
+    const buf = Buffer.alloc(8192);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    return jpegDims(buf.subarray(0, n));
+  } catch {
+    return "";
+  } finally {
+    if (fd) closeSync(fd);
+  }
+}
+
 function snapshotName(stream) {
   const ts = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "_");
   return `${safeStream(stream)}_${ts}.jpg`;
@@ -410,7 +474,7 @@ async function grab(ctx, cfg, stream, opts = {}) {
     // the other way round).
     const twin = streamName === cfg.stream ? "latest.jpg" : `latest-${safeStream(streamName)}.jpg`;
     writeFileSync(join(dir, twin), buf);
-    return { path, bytes: buf.length, host: hit.host, query: q.toString() };
+    return { path, bytes: buf.length, dims: jpegDims(buf), host: hit.host, query: q.toString() };
   } catch (e) {
     // Only add the codec hint when the failure is actually a codec/stream shape. Appending it to a 401 sent
     // people off to re-run Install for an authentication problem.
@@ -465,10 +529,129 @@ async function takeFrame(ctx, cfg, params = {}, policy = {}) {
   } catch {
     /* a lock we cannot write means no cooldown, not no frame. The frame is the point. */
   }
+  // A look re-arms the warm window: the frame just taken is proof the producer is alive NOW, and the next
+  // look is the one that benefits from it still being alive. policy.noWarm is for a caller that is about to
+  // exit (the one-shot CLI), where a holder would be opened and dropped in the same breath.
+  if (!policy.noWarm) armWarm(ctx, cfg);
   return { ...got, dir };
 }
 
-export { probeHosts, listStreams, grab, takeFrame, recentSnaps, loadConfig, dirOf, stateHome, globalConfigFile, globalEnvFile };
+// --- warm: a throwaway consumer, so ffmpeg is already running when the frame is asked for -----------------
+// go2rtc starts the producer when a consumer appears and lets it exit when none is left, which is why an
+// idle camera is cheap and a cold look costs ~1.3 s. `/cam warm on` opens /api/stream.mjpeg?src=<stream>,
+// counts the bytes and throws them away - it is NOT a frame source (frames still come through takeFrame,
+// with the cooldown and the on-disk copy intact), it only keeps the producer hot so the NEXT grab answers in
+// ~50 ms.
+//
+// Session-scoped by construction: the window is re-armed by a look or by /cam warm on and lapses warm_idle
+// seconds later, at which point the holder is destroyed and the host idles the camera out. Nothing is spawned
+// and nothing outlives the process - when pi exits, the socket closes with it and the camera goes cold. That
+// is why warm defaults to off: an always-hot webcam is a privacy posture, not a performance tweak, and it has
+// to be something he switched on.
+const warm = { req: null, until: 0, bytes: 0, frames: 0, host: "", err: "", timer: null };
+
+const warmSecs = (cfg) => Math.max(0, Number(cfg.warm_idle ?? 120) || 0);
+
+function warmStop() {
+  if (warm.timer) {
+    clearInterval(warm.timer);
+    warm.timer = null;
+  }
+  if (warm.req) {
+    try {
+      warm.req.destroy();
+    } catch {}
+    warm.req = null;
+  }
+  warm.until = 0;
+}
+
+function warmHold(ctx, cfg) {
+  // Re-read the config every attempt, so `/cam warm off` or a project that switched it off is honoured by a
+  // holder that is already retrying.
+  const c = cfg ?? loadConfig(ctx);
+  if (!c.warm || Date.now() >= warm.until) return warmStop();
+  activeHost(ctx, c).then((hit) => {
+    if (!hit.host) {
+      warm.err = "no host answers";
+      return;
+    }
+    warm.host = hit.host;
+    const q = new URLSearchParams({ src: c.stream });
+    const req = httpGetRaw(
+      `${hit.host}/api/stream.mjpeg?${q.toString()}`,
+      { headers: c.auth ? { Authorization: c.auth } : {} },
+      (res) => {
+        if (res.statusCode !== 200) {
+          // A named reason, not a silent retry: 404 here means this go2rtc does not serve that endpoint, and
+          // a holder that never says so looks like a warm camera that never got warm.
+          warm.err = `stream.mjpeg answered ${res.statusCode}`;
+          res.resume();
+          warm.req = null;
+          return;
+        }
+        warm.err = "";
+        res.on("data", (chunk) => {
+          warm.bytes += chunk.length; // counted so /cam warm status can prove it is really consuming
+          warm.frames++;
+        });
+        res.on("end", () => {
+          warm.req = null;
+        });
+        res.on("error", () => {
+          warm.req = null;
+        });
+      },
+    );
+    req.on("error", (e) => {
+      warm.err = e.message;
+      warm.req = null;
+    });
+    warm.req = req;
+  });
+}
+
+// One interval does both jobs: expire the window, and re-open a holder go2rtc closed mid-window (it drops idle
+// MJPEG consumers, and a holder that gives up on the first close stops warming exactly when warming was the
+// point). One interval, one holder, one clock - a second implementation of "is it warm" is how this feature
+// would get a second bug.
+function warmTick(ctx) {
+  const cfg = loadConfig(ctx);
+  if (!cfg.warm || Date.now() >= warm.until || !warmSecs(cfg)) {
+    if (warm.req || warm.timer) {
+      warmStop();
+      ctx.ui?.notify?.("cam warm: window lapsed - the camera is cold again", "info");
+    }
+    return;
+  }
+  if (!warm.req) warmHold(ctx, cfg);
+}
+
+function armWarm(ctx, cfg) {
+  if (!cfg.warm) return false;
+  const secs = warmSecs(cfg);
+  if (!secs) return false;
+  warm.until = Date.now() + secs * 1000;
+  if (!warm.timer) warm.timer = setInterval(() => warmTick(ctx), 5000);
+  if (!warm.req) warmHold(ctx, cfg);
+  return true;
+}
+
+function warmStatus(ctx, cfg) {
+  const left = warm.req || warm.timer ? Math.max(0, Math.round((warm.until - Date.now()) / 1000)) : 0;
+  return {
+    on: !!cfg.warm,
+    holding: !!warm.req,
+    left,
+    host: warm.host,
+    bytes: warm.bytes,
+    chunks: warm.frames,
+    idle: warmSecs(cfg),
+    err: warm.err,
+  };
+}
+
+export { probeHosts, listStreams, grab, takeFrame, recentSnaps, loadConfig, dirOf, stateHome, globalConfigFile, globalEnvFile, jpegDims, peekDims, armWarm, warmStop, warmStatus };
 
 export default function (pi) {
   if (tui) {
@@ -491,9 +674,9 @@ export default function (pi) {
   };
 
   pi.registerCommand("cam", {
-    description: "Host webcam (go2rtc): /cam list | grab [stream] [w= h= rotate= cache=] | latest [n] | watch on|off | probe | set k=v | help",
+    description: "Host webcam (go2rtc): /cam list | grab [stream] [w= h= rotate= cache=] | latest [n] | watch on|off | warm on|off|status | probe | set k=v | help",
     getArgumentCompletions: (prefix) => {
-      const subs = ["list", "grab", "latest", "watch", "probe", "set", "help"].map((s) => ({ value: s, label: s }));
+      const subs = ["list", "grab", "latest", "watch", "warm", "probe", "set", "help"].map((s) => ({ value: s, label: s }));
       const hit = subs.filter((s) => s.value.startsWith(prefix));
       return hit.length ? hit : null;
     },
@@ -509,13 +692,15 @@ export default function (pi) {
           "grab [stream] [opts]  one JPEG into " + dirOf(ctx, cfg) + " (w= h= rotate= cache=)",
           "latest [n]            snapshots already on disk",
           "watch on|off|status   one frame per exchange he started (armed by a typed message, fired at agent_settled)",
-          "set k=v               stream dir w h rotate cache hosts user pass watch_min",
+          "warm on|off|status    hold the producer open between looks (~1.3s cold grab -> ~50ms warm grab); cools off warm_idle seconds after the last look",
+          "set k=v               stream dir w h rotate cache hosts user pass watch_min warm warm_idle",
           `tool                    cam(src w h rotate cache force) - one live frame returned as an image`,
           `tool                    screen(rotate cache force) - one screenshot per Windows monitor as images`,
           `config (project)      ${configFile(ctx)}`,
           `config (machine)      ${globalConfigFile()}`,   // <  project <  CAM_* env; see docs/cam.md
           `state home            ${stateHome()} (frames, go2rtc.yaml) - CAM_STATE_DIR moves it`,
           `cooldown              ${Math.round(Math.max(0, Number(cfg.watch_min ?? 3)) || 0)}s between looks for the tool, watch and the CLI (/cam grab is he asking, so it is not throttled)`,
+          `warm                  ${cfg.warm ? `ON - producer held open, ${warmSecs(cfg)}s after the last look (status: ${warmStatus(ctx, cfg).holding ? "holding" : "not holding"})` : "OFF - every look pays a cold start (~1.3s on this host)"}`,
           `credentials           ${cfg.user ? `user '${cfg.user}' from ${cfg.credsSource}` : "none - the service is not gated, or the YAML has no api.username"}`,
           `service               go2rtc on the Windows host, port 1984 (tools/cam-host.ps1 in this package)`,
         ]);
@@ -545,7 +730,17 @@ export default function (pi) {
         const hit = await activeHost(ctx, cfg);
         if (!hit.host) return;
         const streams = await listStreams(hit.host, cfg.auth ?? "");
-        return show(ctx, `/cam list — ${streams.length} stream(s) on ${hit.host}`, streams.map((s) => `  ${s.name}  ${s.codecs}`));
+        // The capture size the service was told to use, read off the source line. It is the answer to "is
+        // this camera FullHD?" before spending a look on it; an exec: producer (the screen streams) picks its
+        // size at runtime, so it has none and says so.
+        return show(
+          ctx,
+          `/cam list — ${streams.length} stream(s) on ${hit.host}`,
+          streams.map((s) => {
+            const cap = (s.producers.join(" ").match(/video_size=(\d+x\d+)/i) ?? [])[1] ?? "size decided by the producer";
+            return `  ${s.name}  ${s.codecs}  capture=${cap}`;
+          }),
+        );
       }
 
       if (head === "grab") {
@@ -563,7 +758,7 @@ export default function (pi) {
         if (!got) return;
         return show(ctx, "/cam grab", [
           `saved ${got.path}`,
-          `${got.bytes} bytes from ${got.host} (${got.query})`,
+          `${got.dims || "?"} · ${got.bytes} bytes from ${got.host} (${got.query})`,
           `read it with the read tool: ${got.path}`,
         ]);
       }
@@ -575,8 +770,35 @@ export default function (pi) {
         return show(
           ctx,
           `/cam latest — ${snaps.length} newest in ${dirOf(ctx, cfg)}`,
-          snaps.map((s) => `  ${s.file}  ${Math.round(s.bytes / 1024)} kB  ${s.mtime.toISOString().slice(0, 19).replace("T", " ")}`),
+          snaps.map((s) => {
+            const d = peekDims(join(dirOf(ctx, cfg), s.file)) || "?";
+            return `  ${s.file}  ${d.padEnd(11)} ${Math.round(s.bytes / 1024)} kB  ${s.mtime.toISOString().slice(0, 19).replace("T", " ")}`;
+          }),
         );
+      }
+
+      if (head === "warm") {
+        const mode = (tokens[1] ?? "status").toLowerCase();
+        if (mode === "on") cfg.warm = true;
+        else if (mode === "off") cfg.warm = false;
+        // "on" with a zero window is a switch that can never do anything: it would save warm=true, arm
+        // nothing and report ON forever. Give it the default window instead and say so in the status line.
+        if (mode === "on" && !warmSecs(cfg)) cfg.warm_idle = DEFAULTS.warm_idle;
+        if (mode !== "status") saveConfig(ctx, cfg);
+        if (mode === "off") warmStop();
+        if (mode === "on") armWarm(ctx, cfg);
+        const s = warmStatus(ctx, cfg);
+        const lines = [
+          s.on
+            ? `warm ON  ${s.holding ? `holding now on ${s.host}` : "not holding yet - it arms on the next look, or re-run /cam warm on"}`
+            : "warm OFF  no holder open - every look pays the cold start",
+          `window              ${s.idle}s after the last look (then the holder closes and the host idles the producer out)`,
+          `consumed            ${s.bytes ? `${Math.round(s.bytes / 1024)} kB in ${s.chunks} chunk(s) - counted and thrown away, it is not a frame source` : "nothing yet"}`,
+          `measured on this host  1.10-1.52s cold grab vs 0.046-0.078s with a consumer open; cache=10s does not rescue a dead producer (1.07s)`,
+        ];
+        if (s.err) lines.push(`last holder error   ${s.err}`);
+        lines.push(`holder              GET /api/stream.mjpeg?src=${cfg.stream} on ${s.host || cfg.hosts[0]}, bytes discarded`);
+        return show(ctx, `/cam warm`, lines);
       }
 
       if (head === "watch") {
@@ -595,7 +817,8 @@ export default function (pi) {
           const k = m[1].toLowerCase();
           const v = m[2];
           if (k === "hosts") cfg.hosts = v.split(",");
-          else if (["w", "h", "rotate", "watch_min"].includes(k)) cfg[k] = Number(v) || 0;
+          else if (["w", "h", "rotate", "watch_min", "warm_idle"].includes(k)) cfg[k] = Number(v) || 0;
+          else if (k === "warm") cfg.warm = truthy(v);
           else cfg[k] = v;
           if (k === "user" || k === "pass") typedCreds = true;
         }
@@ -606,6 +829,10 @@ export default function (pi) {
         // Report what was WRITTEN, not cfg: cfg carries `auth` (the Basic header, i.e. the password in
         // base64) and printing it put a secret in the transcript.
         const persisted = saveConfig(ctx, cfg);
+        // warm is a live thing, not just a value in a file. Without this, `set warm=off` would leave the
+        // holder consuming until its window happened to lapse.
+        if (cfg.warm) armWarm(ctx, cfg);
+        else warmStop();
         return ctx.ui.notify(`cam config saved: ${JSON.stringify(persisted)}`, "info");
       }
 
@@ -654,22 +881,24 @@ export default function (pi) {
       if (!got) {
         return {
           content: [{ type: "text", text: "cam: no frame. Run /cam probe; name the failure instead of retrying." }],
-          details: { ok: false, skipped: false, path: "", bytes: 0, host: "" },
+          details: { ok: false, skipped: false, path: "", bytes: 0, dims: "", host: "" },
         };
       }
       if (got.skipped) {
         return {
           content: [{ type: "text", text: `SKIPPED: a frame was taken ${got.since}s ago (${got.path} is still on disk). Not an error.` }],
-          details: { ok: true, skipped: true, path: got.path, bytes: 0, host: "" },
+          details: { ok: true, skipped: true, path: got.path, bytes: 0, dims: peekDims(got.path), host: "" },
         };
       }
       const b64 = readFileSync(got.path).toString("base64");
       return {
         content: [
-          { type: "text", text: `frame ${got.path} (${got.bytes} bytes) from ${got.host}` },
+          // The size goes in the text half, not only in details: "the camera is giving 1280x720, not the
+          // 1920x1080 the host config asked for" is a fact the agent can act on in the same turn.
+          { type: "text", text: `frame ${got.path} (${got.dims || "?"}, ${got.bytes} bytes) from ${got.host}` },
           { type: "image", data: b64, mimeType: "image/jpeg" },
         ],
-        details: { ok: true, skipped: false, path: got.path, bytes: got.bytes, host: got.host },
+        details: { ok: true, skipped: false, path: got.path, bytes: got.bytes, dims: got.dims, host: got.host },
       };
     },
   });
@@ -708,6 +937,7 @@ export default function (pi) {
       // Probe available per-monitor streams. Try screen-1 through screen-4 and grab from each.
       // Use the first grab for cooldown checking, then grab the rest with force to bypass cooldown.
       const images = [];
+      const sizes = [];
       let firstError = null;
       let firstSkipped = null;
 
@@ -735,18 +965,20 @@ export default function (pi) {
         // Got a valid frame
         const b64 = readFileSync(got.path).toString("base64");
         images.push({ type: "image", data: b64, mimeType: "image/jpeg" });
+        sizes.push(got.dims || "?");
       }
 
       // If we got at least one image, return them all
       if (images.length > 0) {
         const textParts = [];
-        textParts.push(`${images.length} monitor screenshot(s)`);
+        const uniq = [...new Set(sizes)];
+        textParts.push(`${images.length} monitor screenshot(s)${uniq.length ? ` [${uniq.join(", ")}]` : ""}`);
         return {
           content: [
             { type: "text", text: textParts.join("\n") },
             ...images,
           ],
-          details: { ok: true, skipped: false, monitors: images.length, path: "", bytes: 0, host: "" },
+          details: { ok: true, skipped: false, monitors: images.length, path: "", bytes: 0, dims: uniq.join(" "), host: "" },
         };
       }
 
@@ -837,7 +1069,7 @@ export default function (pi) {
       c.ui?.notify(`cam watch: skipped - a frame was taken ${got.since}s ago (watch_min=${got.minSec}s)`, "info");
       return;
     }
-    c.ui?.notify(`cam watch: ${got.path} (${Math.round(got.bytes / 1024)} kB)`, "info");
+    c.ui?.notify(`cam watch: ${got.path} (${got.dims || "?"}, ${Math.round(got.bytes / 1024)} kB)`, "info");
     pi.sendUserMessage(`[cam watch] fresh frame: ${got.path} — read it before you answer about his body or the room.`, {
       deliverAs: "followUp",
     });

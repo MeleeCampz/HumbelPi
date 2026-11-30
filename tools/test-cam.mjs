@@ -27,7 +27,7 @@ import { createServer } from "node:http";
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import camExtension, { listStreams, loadConfig } from "../extensions/cam.mjs";
+import camExtension, { jpegDims, listStreams, loadConfig, warmStop } from "../extensions/cam.mjs";
 
 // One throwaway world for the whole run: state home and project both under a temp dir.
 const TMP = mkdtempSync(join(tmpdir(), "camtest-"));
@@ -60,6 +60,10 @@ const authSeen = [];
 let gate = false;
 let gateUser = "";
 let gatePass = "";
+// The warm holder endpoint is counted, and so is how many holders are OPEN right now. "warm off closed it"
+// has to be a fact about a socket, not a fact about a variable inside the extension.
+let warmHits = 0;
+let warmOpen = 0;
 // The screen stream answers with different bytes than the camera, so "a screenshot must not overwrite the
 // camera's latest.jpg" is provable rather than asserted about identical files.
 const JPEG_SCREEN = Buffer.concat([JPEG, Buffer.alloc(512, 0x41)]);
@@ -91,6 +95,27 @@ const stub = createServer((req, res) => {
   if (req.url.startsWith("/api/frame.jpeg")) {
     res.writeHead(200, { "content-type": "image/jpeg" });
     return res.end(req.url.includes("src=screen") ? JPEG_SCREEN : JPEG);
+  }
+  if (req.url.startsWith("/api/stream.mjpeg")) {
+    // What /cam warm holds open. It has to behave like the real thing - a stream that keeps feeding until the
+    // consumer goes - because a 200 that ends at once would let a holder that leaks or gives up pass as warm.
+    warmHits++;
+    warmOpen++;
+    res.writeHead(200, { "content-type": "multipart/x-mixed-replace; boundary=--frame" });
+    const iv = setInterval(() => {
+      try {
+        res.write(Buffer.concat([Buffer.from("--frame\r\nContent-Type: image/jpeg\r\n\r\n", "utf8"), JPEG]));
+      } catch {
+        clearInterval(iv);
+      }
+    }, 80);
+    const stop = () => {
+      clearInterval(iv);
+      warmOpen = Math.max(0, warmOpen - 1);
+    };
+    req.on("close", stop);
+    res.on("close", stop);
+    return;
   }
   if (req.url.startsWith("/api")) {
     res.writeHead(200, { "content-type": "application/json" });
@@ -152,6 +177,31 @@ let r = await run("help");
 ok(r.lines.some((l) => l.includes("grab")), "help renders a report");
 ok(r.lines.some((l) => l.includes("cam(src w h rotate cache force)")), "help names the cam tool", joined(r));
 ok(r.lines.some((l) => l.includes("3s between looks")), "help prints the 3 s look budget", joined(r));
+ok(r.lines.some((l) => l.includes("warm on|off|status")), "help names /cam warm", joined(r));
+
+// --- frame size: read off the JPEG, not off a config ---------------------------------------------------------------------------------
+// go2rtc scales a snapshot DOWN and never up, so "is this camera FullHD?" is only answerable from the frame.
+// A synthetic SOF (past an APP0 segment, the shape real cameras put in front of it) proves the reader is
+// reading the marker rather than getting lucky on the stub's own 1x1.
+const mkSof = (w, h) => {
+  const b = Buffer.alloc(64);
+  b[0] = 0xff;
+  b[1] = 0xd8; // SOI
+  b[2] = 0xff;
+  b[3] = 0xe0; // APP0
+  b.writeUInt16BE(16, 4);
+  b[20] = 0xff;
+  b[21] = 0xc0; // SOF0 at 2+2+16
+  b.writeUInt16BE(17, 22);
+  b[24] = 8; // sample precision
+  b.writeUInt16BE(h, 25);
+  b.writeUInt16BE(w, 27);
+  return b;
+};
+ok(jpegDims(mkSof(1920, 1080)) === "1920x1080", "jpegDims reads FullHD out of a SOF that sits behind an APP0", jpegDims(mkSof(1920, 1080)));
+ok(jpegDims(mkSof(1280, 720)) === "1280x720", "and reads 720p too - the size this host is currently stuck on", jpegDims(mkSof(1280, 720)));
+ok(jpegDims(JPEG) === "1x1", "jpegDims reads the stub's real 1x1 JPEG", jpegDims(JPEG));
+ok(jpegDims(Buffer.from("not a jpeg at all")) === "", "a non-JPEG gets no invented size", JSON.stringify(jpegDims(Buffer.from("nope"))));
 
 r = await run("probe");
 ok(r.lines.some((l) => l.includes("up via")), "probe finds the route", joined(r));
@@ -176,6 +226,7 @@ const lastUrl = seen[seen.length - 1] ?? "";
 const stateFrames = join(STATE, "cam", "frames");
 ok(r.lines.some((l) => norm(l).includes(norm(stateFrames))), "grab writes into the machine-level frames dir", joined(r));
 ok(lastUrl.includes("width=640") && lastUrl.includes("rotate=90") && lastUrl.includes("cache=10s"), "grab forwards query params", lastUrl);
+ok(r.lines.some((l) => l.includes("1x1 ·")), "/cam grab reports the size that arrived, not the size asked for", joined(r));
 
 const files = readdirSync(stateFrames);
 const named = files.filter((f) => f.startsWith("cam_") && f.endsWith(".jpg"));
@@ -185,6 +236,7 @@ ok(!readdirSync(repo).some((f) => f === "downloads"), "no frames directory was c
 
 r = await run("latest 3");
 ok(r.lines.length >= 1, "latest lists snapshots", joined(r));
+ok(r.lines.some((l) => l.includes("1x1")), "latest lists each snapshot's size", joined(r));
 
 // A project may still name its own frames dir (PiChat keeps downloads/CAM). It has to win, or the default
 // silently overrides a decision somebody made about where his photographs live.
@@ -382,6 +434,7 @@ ok(norm(written) === norm(join(toolRepo, "downloads/CAM", written.split(/[\\/]/)
 ok(decoded.equals(onDisk) && decoded.subarray(0, 3).toString("hex") === "ffd8ff" && decoded.includes(Buffer.from("ffd9", "hex")), "the image block is real JPEG bytes, not a stub of the right shape", `${decoded.length} bytes == the ${onDisk.length}-byte file, SOI FFD8FF, EOI FFD9 present`);
 ok(first.details.bytes === onDisk.length, "details.bytes matches the file on disk", `${first.details.bytes} vs ${onDisk.length}`);
 ok(first.content.some((c) => c.type === "text" && c.text.includes(written)), "the text half names the path too", first.content[0]?.text ?? "");
+ok(first.details.dims === "1x1" && first.content[0].text.includes("(1x1,"), "the tool names the frame size in the text AND in details", `${first.details.dims} | ${first.content[0].text}`);
 
 // The cooldown is inside the tool, not left to judgement - this is the guard a GLOBAL tool needs most.
 const second = await tool.execute("call-2", {}, undefined, undefined, toolCtx);
@@ -414,6 +467,7 @@ const scr = await screenTool.execute("scr-2", { force: true }, undefined, undefi
 const scrImg = (scr.content ?? []).find((c) => c.type === "image");
 ok(!!scrImg && scrImg.mimeType === "image/jpeg", "the screen tool returns an image block", JSON.stringify((scr.content ?? []).map((c) => c.type)));
 ok(scr.details.monitors >= 1, "details reports how many monitors came back", JSON.stringify(scr.details));
+ok(scr.content[0].text.includes("[1x1]"), "the screen text names the size of what it returned", scr.content[0].text);
 const toolFrames = readdirSync(join(toolRepo, "downloads", "CAM"));
 ok(toolFrames.some((f) => /^screen-\d+_\d{8}_\d{6}\.jpg$/.test(f)), "each monitor snapshot is named screen-<n>_<ts>.jpg", toolFrames.join(","));
 ok(toolFrames.some((f) => f.startsWith("latest-screen-")), "each monitor gets its own latest-screen-<n>.jpg twin", toolFrames.join(","));
@@ -430,6 +484,62 @@ ok(
   "a hostile stream name still lands inside the frames dir",
   weird.details.path,
 );
+
+// --- /cam warm: a throwaway consumer, so the next grab is not a cold start --------------------------------
+// Measured on the live host (2026-11-30): 1.10-1.52s cold, 0.046-0.078s with any consumer already open, and
+// cache=10s does not rescue a dead producer (1.07s). What is under test here is the LIFECYCLE, not the
+// request: on opens exactly one holder, it is really open (the stub counts open sockets), a look re-arms it,
+// off closes it and does not reconnect, and a window that lapses closes it by itself. A holder that leaks is
+// a camera still running after he said stop - the one failure this feature is not allowed to have.
+const sleep = (ms) => new Promise((res2) => setTimeout(res2, ms));
+
+r = await run("warm on");
+ok(joined(r).includes("warm ON"), "/cam warm on reports ON", joined(r));
+await sleep(1500);
+ok(warmOpen === 1, "warm holds exactly one consumer", `open=${warmOpen}`);
+ok(seen.some((u) => u.startsWith("/api/stream.mjpeg?src=cam")), "the holder is a real GET on the stream endpoint", seen.filter((u) => u.startsWith("/api/stream")).join(",") || "none");
+
+r = await run("warm status");
+ok(joined(r).includes("holding now"), "status says holding", joined(r));
+ok(/kB in \d+ chunk/.test(joined(r)), "status proves it is consuming bytes, not just parking a socket", joined(r));
+
+await run("warm off");
+await sleep(700); // the stub counts a holder as open until its socket really closes - that is the honest clock
+ok(warmOpen === 0, "/cam warm off closes the holder", `open=${warmOpen}`);
+const hitsAfterOff = warmHits;
+await sleep(1500);
+ok(warmOpen === 0 && warmHits === hitsAfterOff, "a closed holder does not reconnect", `${hitsAfterOff} -> ${warmHits} hits, open=${warmOpen}`);
+
+// A look re-arms it. warmStop() is the same call the lapse path makes, so the holder is genuinely closed
+// here and only takeFrame can open it again.
+await run("set warm=1");
+await sleep(1200);
+const hitsBeforeLook = warmHits;
+warmStop();
+await sleep(700);
+ok(warmOpen === 0, "the holder is closed again before the look", `open=${warmOpen}`);
+r = await run("grab cam");
+await sleep(1500);
+ok(warmHits > hitsBeforeLook && warmOpen === 1, "a look re-arms a holder that had closed (cfg warm, no /cam warm typed)", `${hitsBeforeLook} -> ${warmHits} hits, open=${warmOpen}`);
+
+// `set warm=off` is a live switch, not just a value in a file.
+await run("set warm=off");
+await sleep(700);
+ok(warmOpen === 0, "set warm=off closes a holder that was already running", `open=${warmOpen}`);
+
+// The window lapses by itself: warm_idle=1 against a 5s tick is gone in ~6s with nobody typing.
+await run("set warm_idle=1");
+notified.length = 0;
+await run("warm on");
+await sleep(1500);
+ok(warmOpen === 1, "warm_idle=1 still opens a holder", `open=${warmOpen}`);
+await sleep(6500);
+ok(warmOpen === 0, "the window lapses on its own - warm is not a permanent camera", `open=${warmOpen}`);
+ok(notified.some((n) => /cold again/.test(n.msg)), "and it says so out loud", JSON.stringify(notified.map((n) => n.msg)));
+
+await run("warm off");
+ok(loadConfig(ctx).warm === false, "warm is off again in the persisted config", JSON.stringify(loadConfig(ctx).warm));
+ok(warmOpen === 0, "nothing is left holding the camera at the end of the suite", `open=${warmOpen}`);
 
 // The budget itself: 3 s, not 20 s. A second look inside one exchange has to be possible when the first frame
 // was not enough; a grab on every tool round still is not.

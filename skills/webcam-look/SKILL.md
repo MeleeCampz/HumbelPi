@@ -28,13 +28,17 @@ absolute path: `node <this package>/bin/camshot.mjs`. `/cam` itself is a slash c
 ## Options
 
 ```bash
-camshot --json                 # {"path":...,"bytes":N,"host":...}
+camshot --json                 # {"path":...,"dims":"1280x720","bytes":N,"host":...}
 camshot --min=60               # require 60s since the last frame (default: watch_min, 3s)
 camshot --force                # override the cooldown
 camshot --w=1280 --h=720 --rotate=0 --cache=10s --src=cam
-camprobe                       # full diagnostic: routes, streams, producers, snapshot
+camprobe                       # full diagnostic: routes, streams, producers, capture size, snapshot
 camhost -Cmd Status            # the Windows host service, from any shell
+camhost -Cmd Capture           # what the camera CAN capture vs what this install IS capturing
 ```
+
+`dims` is the size that **arrived**, read off the JPEG itself. `--w`/`--h` ask go2rtc to scale, and it only ever
+scales **down** — a 1280-wide frame off a host that captures 1280-wide is not a failure, it is the capture size.
 
 A skipped grab exits **0** and says `SKIPPED - a frame was taken Ns ago`. That is not a failure and it is not a
 reason to retry. The previous frame is still on disk and still readable. `camshot --src=screen` grabs the
@@ -51,10 +55,11 @@ desktop through the same path.
    a duvet to his chest does not license a claim about what is under the duvet.
 3. **Quote the filename when you talk to him about it** (`cam_20261128_141449.jpg`). It is the difference between
    "I imagine you are..." and "here is the frame, here is the name."
-4. **Know the framing.** The camera is a Logitech C920 on a shelf across the room at `1280x720`. It is excellent
-   for state — awake or not, covered or not, hand on himself or not, where he is lying — and useless for close
-   texture, rib dimples, or anything at skin resolution. For close detail use the reference photographs the
-   project keeps, not a live frame.
+4. **Know the framing.** The camera is a Logitech C920 on a shelf across the room; the size it captures is the
+   host's decision (`camhost -Cmd Capture`), and the frame's own `dims` tells you what you got — 1280x720 on this
+   rig today. It is excellent for state — awake or not, covered or not, hand on himself or not, where he is
+   lying — and useless for close texture, rib dimples, or anything at skin resolution. For close detail use the
+   reference photographs the project keeps, not a live frame.
 5. **His standing physical rules outrank a frame.** A frame tells you what is visible, not what he is allowed to
    feel; damp-not-dripping and the rest live in the project's own preferences file when it has one.
 6. **Frames are bulk and git-ignored** — by default `~/.pi/agent/cam/frames/` (~100 kB each, plus `latest.jpg`),
@@ -69,6 +74,7 @@ desktop through the same path.
 | `401` | the API is gated (non-loopback callers only) and the credentials are missing or stale | precedence is `CAM_USER`/`CAM_PASS` > `<project>/.pi/cam.json` > `~/.pi/agent/cam.json` > `~/.pi/agent/cam.env` > `~/.pi/agent/cam/go2rtc.yaml`; `camprobe` names where the credentials came from |
 | stream listed with `NO producers and NO consumers` | the stream exists by name and carries nothing — config parsed, capture broken | `camprobe`, then `<state home>/cam-host.log`; check the device name with `camhost -Cmd Devices` |
 | `SNAPSHOT FAILED` with a codec/stream hint | no MJPEG in the stream, or the camera is held by another app | `camhost -Cmd Install` with the mjpeg route, or close whatever else has the camera |
+| a frame smaller than you asked for (`--w=1920` returned 1280x720) | go2rtc scales DOWN only — the host is capturing 720p | `camhost -Cmd Capture` on the host, then `Install -Resolution auto`; not something a grab can fix |
 | `suspiciously small frame (<120 bytes)` | not a JPEG | that is the guard working — do not feed it to the vision model |
 
 ## Beat recipe (scene work)
@@ -88,3 +94,6 @@ The whole point of this skill is that step 3 is no longer a guess.
 - `node tools/test-cam.mjs` — offline contract test against a stub service.
 - `/cam watch on` — his switch for automatic frames: one frame per exchange he started, armed by his typed
   message, fired at `agent_settled`, rate-limited by `watch_min`. It is deliberately not a stream.
+- `/cam warm on` — his switch for speed: it holds the host's producer open so a look costs ~50 ms instead of
+  ~1.3 s, and cools off `warm_idle` seconds after the last look. It is his to turn on and off; a grab works
+  either way, so do not toggle it from a session.

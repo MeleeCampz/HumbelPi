@@ -55,14 +55,16 @@ console.log(`\nUP via ${hit.host}`);
 console.log(`  go2rtc ${info.version}  revision ${info.revision}`);
 console.log(`  config  ${info.config_path ?? "?"}   <- this is where the service was installed from`);
 
+let streams = [];
 try {
-  const streams = await listStreams(hit.host, cfg.auth ?? "");
+  streams = await listStreams(hit.host, cfg.auth ?? "");
   if (!streams.length) {
     console.log("\nNO STREAMS - the YAML did not parse, so the service is serving nothing.");
     console.log("Read the host log named above (cam-host.log next to that config) for: yaml: line N: ...");
   } else {
     for (const s of streams) {
-      console.log(`  stream ${s.name}  codecs: ${s.codecs}`);
+      const cap = (s.producers.join(" ").match(/video_size=(\d+x\d+)/i) ?? [])[1];
+      console.log(`  stream ${s.name}  codecs: ${s.codecs}${cap ? `  capture=${cap}` : "  capture=decided by the producer"}`);
       for (const p of s.producers) console.log(`      producer ${p}`);
       for (const c of s.consumers) console.log(`      consumer ${c}`);
     }
@@ -78,5 +80,16 @@ if (!got) {
   console.log("(camhost -Cmd Devices), camera held by another app, no MJPEG codec in the stream.");
   process.exit(1);
 }
-console.log(`SNAPSHOT OK  ${got.path}  ${got.bytes} bytes`);
+console.log(`SNAPSHOT OK  ${got.path}  ${got.dims || "?"}  ${got.bytes} bytes`);
+// Asked-for size vs arrived size, because the two are different facts and only one of them is the camera.
+// go2rtc scales a snapshot DOWN and never up: a 1280-wide frame off a source line that says 1920x1080 means
+// something scaled, and a 1280-wide frame off a source line that says 1280x720 means the host is CAPTURING
+// 720p - re-run `camhost -Cmd Install -Resolution auto` if the camera can do better.
+const mine = streams.find((s) => s.name === cfg.stream);
+const want = mine && (mine.producers.join(" ").match(/video_size=(\d+x\d+)/i) ?? [])[1];
+if (want && got.dims) {
+  console.log(`  asked for ${want} in the source line, got ${got.dims}${want === got.dims ? " - the capture size and the frame agree" : " - they disagree (a snapshot is scaled DOWN only, never up)"}`);
+} else if (got.dims) {
+  console.log(`  frame is ${got.dims}; this producer names no video_size (an exec: source picks its own size at runtime)`);
+}
 console.log("Read it with the read tool - that is what a vision model sees.");

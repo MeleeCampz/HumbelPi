@@ -7,7 +7,14 @@
  *   camshot --w=1280 --cache=10s --rotate=0 --src=cam
  *   camshot --force         -> ignore the cooldown
  *   camshot --min=60        -> require 60s since the last frame
- *   camprobe                -> the full diagnostic (routes, streams, snapshot)
+ *   camprobe                -> the full diagnostic (routes, streams, snapshot, frame size)
+ *
+ * The frame size is reported (--json carries `dims`): what arrived, read off the JPEG, because go2rtc only
+ * ever scales a snapshot DOWN and a 1280-wide result means the host captures 1280-wide.
+ *
+ * `/cam warm` does not apply here, and deliberately so: this process exits the moment it has printed a path,
+ * so a keep-alive holder opened here would die with it and warm nothing. takeFrame is called with
+ * noWarm=true; the warm window is a pi-session thing.
  *
  * Why this exists as a script and not just `/cam grab`: `/cam` is a slash command, and a slash command is
  * something HE types, not something the agent can call. This is the on-demand path - bash is.
@@ -75,7 +82,8 @@ const got = await takeFrame(
     cache: opt("cache", cfg.cache),
     force: flag("force"),
   },
-  { min: Number(opt("min", cfg.watch_min ?? 3)) },
+  // noWarm: a one-shot CLI cannot hold a producer open - it is gone a millisecond after this line.
+  { min: Number(opt("min", cfg.watch_min ?? 3)), noWarm: true },
 );
 
 if (got && got.skipped) {
@@ -97,4 +105,4 @@ if (!got) {
   process.exit(1);
 }
 
-out({ path: got.path, bytes: got.bytes, host: got.host ?? cfg.hosts[0], note: `cooldown set: ${Math.round(Math.max(0, Number(cfg.watch_min ?? 3)) || 0)}s` });
+out({ path: got.path, dims: got.dims, bytes: got.bytes, host: got.host ?? cfg.hosts[0], note: `cooldown set: ${Math.round(Math.max(0, Number(cfg.watch_min ?? 3)) || 0)}s` });

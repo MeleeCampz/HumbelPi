@@ -524,7 +524,8 @@ written as comments in `extensions/cam.mjs`, in the function that would otherwis
 
 - **`cam` (tool)** — the agent-side path: one live frame returned **as an image block**, so it can state what it
   actually sees instead of assuming. Parameters `src w h rotate cache force`; a skipped grab (cooldown) is not an
-  error and gets no image.
+  error and gets no image. The text line and `details` carry `dims` — the size that ARRIVED, read off the JPEG —
+  because a size asked for is not a size captured.
 - **`screen` (tool)** — one screenshot of the Windows desktop (all monitors, via ffmpeg's gdigrab on the same
   go2rtc service), returned the same way. Shares the camera's cooldown: one look budget, whichever surface you
   look through. The `screen:` stream is config-only, so a host installed before this feature needs one
@@ -533,20 +534,34 @@ written as comments in `extensions/cam.mjs`, in the function that would otherwis
   from **any** folder (`bin/` is on PATH inside every sandbox because this repo is mounted read-only there),
   prints the frame path, and the agent then `read`s it. `/cam` is a slash command *you* type, so it was never
   reachable from bash.
-- **`/cam probe|list|grab|latest|watch|set|help`** — your switch. `/cam grab` is you asking, so it is not
+- **`/cam probe|list|grab|latest|watch|warm|set|help`** — your switch. `/cam grab` is you asking, so it is not
   throttled. `/cam watch on` takes **one frame per exchange you started** — armed by your typed message, fired
   when the agent settles, rate-limited by `watch_min` (default 3 s). It is deliberately not a stream: a grab
   loop armed on `message_end` re-armed itself and ate a whole session on 2026-11-28.
+- **`/cam warm on`** — holds the producer open between looks, so a look costs ~50 ms instead of ~1.3 s. go2rtc
+  exits the ffmpeg dshow producer ~20-25 s after the last consumer leaves, and `cache=` does not rescue a dead
+  one, so warm holds a throwaway MJPEG consumer whose bytes are counted and thrown away. It cools off
+  `warm_idle` seconds (default 120) after the **last** look and closes at `session_shutdown`; default OFF, and
+  `warm_idle=0` is refused. `warm status` says what is being consumed, on which host.
 - Config order: built-in defaults → `~/.pi/agent/cam.json` (the machine's camera) → `<project>/.pi/cam.json`
   (this project's) → `CAM_*` env. Credentials have their own order ending in the service's own YAML
   (`~/.pi/agent/cam/go2rtc.yaml`), and a password *derived* from a source is never copied into a project config.
-- The host service is installed and run **outside any repo**: `camhost -Cmd Install|Start|Stop|Status|Devices|Probe|Doctor|Autostart|Autostop`
+- The host service is installed and run **outside any repo**: `camhost -Cmd Install|Start|Stop|Status|Capture|Devices|Probe|Doctor|Autostart|Autostop`
   (`bin/camhost.ps1` / `.cmd` / `camhost` → `tools/cam-host.ps1`). `-RepoDir <path>` migrates an older
-  repo-based install, moving the binary, config, credentials and frames into the state home.
+  repo-based install, moving the binary, config, credentials and frames into the state home. Capture size is
+  `-Resolution auto` (the default): it reads the device's own mode list (`-list_options true`) and takes the
+  biggest mode it supports at `-Framerate` — compressed (MJPG) beats raw at any size, an unfamiliar format name
+  counts as raw, capped by `-MaxResolution` (default `1920x1080`) — so FullHD is taken when the camera can do it
+  and 720p when it cannot, and every frame the model is shown is reported with the size it actually arrived at.
+  `-Cmd Capture` answers "what can this camera do, and what is this install capturing?" without changing anything.
 - Behaviour skill: `skills/webcam-look/` — grab, look, state only what is in the frame, one frame per thing
   worth looking at.
 
-Test: `node tools/test-cam.mjs` — 58 checks against a stub that gates non-loopback callers the way go2rtc does.
+Test: `node tools/test-cam.mjs` — 87 checks against a stub that gates non-loopback callers the way go2rtc does,
+incl. a streaming `/api/stream.mjpeg` endpoint that counts how many warm holders are open, and frames served at
+two different sizes so the reported size is measured rather than assumed. The host half has its own gate:
+`pwsh -NoProfile -File tools/test-cam-host.ps1` — 38 checks of the resolution decisions against a stub ffmpeg,
+no camera and no Windows needed (it runs in `mcr.microsoft.com/powershell` too).
 
 ## What's inside
 
@@ -616,10 +631,13 @@ tools/
                      stamps the chat-template thinking shape, re-points every sandbox at the
                      host's selection — run it on the host
   cam-host.ps1       the camera host installer/controller — writes ~/.pi/agent/cam/, owns the Windows
-                     service (Install/Start/Stop/Status/Devices/Probe/Doctor/Autostart/Autostop), migrates a legacy
-                     repo-based install with -RepoDir. Run on the Windows host, never in a container
-  test-cam.mjs       /cam + cam tool contract test against a gated stub service — 49 checks, no camera,
+                     service (Install/Start/Stop/Status/Capture/Devices/Probe/Doctor/Autostart/Autostop), picks
+                     the capture size off the device's own mode list, migrates a legacy repo-based install with
+                     -RepoDir. Run on the Windows host, never in a container
+  test-cam.mjs       /cam + cam tool contract test against a gated stub service — 87 checks, no camera,
                      no host service, no pi, and nothing it reads or writes touches a real config
+  test-cam-host.ps1  the host half's gate — 38 checks of cam-host.ps1's resolution decisions against a stub
+                     ffmpeg (range-shaped and per-size mode lists), offline on any PowerShell
   test-*.ts          regression tests — npx tsx tools/test-ask-flow.ts |
                      test-backlog-scroll.ts (needs pi's own node_modules on NODE_PATH) |
                      test-yolo.ts | test-secret-scan.ts | test-plan-state.ts |

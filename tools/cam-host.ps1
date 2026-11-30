@@ -23,6 +23,7 @@
 #   -Start [-Background]  start the service, wait for /api, print listening state
 #   -Stop                 stop it
 #   -Status               version + streams + whether snapshots answer
+#   -Capture              what the camera CAN capture and what this install IS asking it for (reads only)
 #   -Devices              list dshow video (and audio) devices, then the modes each one offers
 #   -Doctor               reimplement go2rtc's ffmpeg version gate, print the verdict and the fix
 #   -Probe                grab one snapshot through the service and save it: proof the whole chain works
@@ -118,12 +119,13 @@
 #     rules back instead of believing the add.
 
 param(
-    [ValidateSet("Install","Start","Stop","Status","Devices","Probe","Doctor","Autostart","Autostop")]
+    [ValidateSet("Install","Start","Stop","Status","Capture","Devices","Probe","Doctor","Autostart","Autostop")]
     [string]$Cmd = "Start",
 
     [string]$Stream   = "cam",
     [string]$Device   = "",                       # dshow video device name; empty = auto-detect first
-    [string]$Resolution = "1280x720",
+    [string]$Resolution = "auto",                   # auto = the biggest mode this camera really offers, up to -MaxResolution. A size pins it.
+    [string]$MaxResolution = "1920x1080",           # the ceiling -Resolution auto may pick. FullHD by default: these frames land in a vision model's context, not in a photo album.
     [string]$Framerate  = "30",
     [string]$PixelFormat = "",                    # dshow has no pixel_format option; passing it now throws
     [string]$AudioDevice = "",                    # set to include the mic in the source
@@ -245,17 +247,110 @@ function Test-Virtual([string]$name) {
     return $name -match "Virtual|VCam|Quest|Emulator|VirtualInput"
 }
 
-function Test-DeviceMode([string]$ff, [string]$Device, [string]$Resolution, [string]$Framerate) {
+function Get-DeviceModes([string]$ff, [string]$Device) {
     # -list_options prints one line per (media type, size): pixel_format=... for a raw format, vcodec=...
     # for a compressed one, each with its own min and max fps. The SAME size can appear twice with
-    # different fps ceilings, so verifying a mode means checking the fps too, not just the resolution.
+    # different fps ceilings, so any judgement about a mode has to include the fps, not just the resolution.
+    # -list_options prints one line per (media type, size RANGE): pixel_format= for a raw format, vcodec= for a
+    # compressed one, and each line carries a min AND a max (size, fps). A range is two claims, not one: the
+    # camera does its SMALLEST size at the LOW fps and its BIGGEST size at the HIGH fps. Reading only the min
+    # side - which is what this function did until 2026-11-30 - paired the smallest size with the biggest fps and
+    # so invented a mode that does not exist, and -Resolution auto then picked 320x240@30 off a camera that does
+    # 1920x1080@30. Both endpoints are added; a build that lists one line per size (min == max) dedups to one
+    # entry and is unaffected.
     $raw = Invoke-Native $ff @("-hide_banner","-f","dshow","-list_options","true","-i","video=$Device")
     $modes = [System.Collections.Generic.List[object]]::new()
     $rx = "(pixel_format|vcodec)=([A-Za-z0-9_]+)\s+min s=(\d+x\d+) fps=(\d+) max s=(\d+x\d+) fps=(\d+)"
     foreach ($m in [regex]::Matches($raw, $rx)) {
-        $modes.Add([pscustomobject]@{ fmt = $m.Groups[2].Value; size = $m.Groups[3].Value; maxfps = [int]$m.Groups[6].Value })
+        $fmt = $m.Groups[2].Value
+        # Two sortable facts precomputed, so every choice below is a plain Sort-Object on property names: the
+        # pixel count, and compressed(1)/raw(0) - see $COMPRESSED_MODES. Sorting on inline script blocks is the
+        # form PowerShell is easiest to mis-parse, and a mode list is not where to find that out.
+        $comp = [int]($COMPRESSED_MODES -contains $fmt)
+        for ($e = 3; $e -le 5; $e += 2) {
+            $size = $m.Groups[$e].Value
+            $wh   = $size -split "x"
+            $px   = [int]$wh[0]
+            $py   = [int]$wh[1]
+            $modes.Add([pscustomobject]@{ fmt = $fmt; size = $size; maxfps = [int]$m.Groups[$e + 1].Value; px = ($px * $py); comp = $comp })
+        }
     }
-    $uniq = @($modes | Group-Object { "$($_.fmt)|$($_.size)|$($_.maxfps)" } | ForEach-Object { $_.Group[0] })
+    # One entry per (format, size), carrying the best fps that size was ever claimed at.
+    return @($modes | Group-Object { "$($_.fmt)|$($_.size)" } | ForEach-Object { ($_.Group | Sort-Object maxfps -Descending)[0] })
+}
+
+function Get-SizeArea([string]$size) {
+    $p = $size -split "x"
+    return ([int]$p[0] * [int]$p[1])
+}
+
+# The compressed half of a mode list. A compressed mode is what frame.jpeg can serve without transcoding, so
+# when a size appears twice (a C920 lists 1920x1080 as raw at 5 fps AND as MJPG at 30 fps) the compressed one is
+# the one to take.
+#
+# Whitelist, not blacklist, and the default is RAW. A blacklist of raw names is what this used to be, and it was
+# wrong on the first real camera: dshow names its raw formats YUY2/UYVY/D8 and its compressed one MJPG, and none
+# of those names were on the list - so YUY2 counted as "compressed" and -Resolution auto preferred a raw mode it
+# could not snapshot. An unknown format is assumed raw, because the cost of that guess is picking a smaller mode
+# that WORKS, and the cost of the other guess is a stream that starts and then has no frame to give.
+$COMPRESSED_MODES = @("mjpeg","mjpg","motion jpeg","jpeg","jpg","h264","avc1","x264","hevc","h265","x265","mpeg4","mp42","xvid","mpeg2video","wmv1","wmv2","wmv3","vc1","vp8","vp9","av1")
+
+function Resolve-Resolution([string]$ff, [string]$Device) {
+    # -Resolution auto (the default) picks the biggest mode this camera ACTUALLY offers, up to -MaxResolution.
+    # FullHD is the ceiling rather than "the largest number on the list" on purpose: the consumer of these
+    # frames is a vision model's context, and 4032x3024 of ceiling is more pixels of desk than anyone asked
+    # for. -MaxResolution moves the ceiling; -Resolution 1280x720 pins the choice to exactly that.
+    #
+    # A pinned size is honoured here too, even though Install only calls this for "auto": a function named
+    # Resolve-Resolution that overwrites an explicit -Resolution when something else calls it is a trap waiting
+    # for the next caller (and -Cmd Capture calls it).
+    if ($Resolution -and $Resolution.ToLower() -ne "auto") {
+        Write-Line "resolution pinned to $Resolution - this function only decides for -Resolution auto"
+        return
+    }
+    $modes = Get-DeviceModes $ff $Device
+    if ($modes.Count -eq 0) {
+        Write-Line "resolution auto: this ffmpeg listed no modes for '$Device' - falling back to 1280x720, unverifiable"
+        $script:Resolution = "1280x720"
+        return
+    }
+    $cap = 0
+    if ($MaxResolution -match "^\d+x\d+$") { $cap = Get-SizeArea $MaxResolution }
+    $under = @($modes | Where-Object { $cap -eq 0 -or $_.px -le $cap })
+    if ($under.Count -eq 0) {
+        # A camera offering nothing at or under the ceiling: take the SMALLEST thing it has rather than the
+        # biggest, and say which one it was.
+        $under = @($modes | Sort-Object px | Select-Object -First 1)
+        Write-Line "resolution auto: nothing at or under $MaxResolution - using the smallest mode it offers instead"
+    }
+    $fits = @($under | Where-Object { $_.maxfps -ge [int]$Framerate })
+    if ($fits.Count -eq 0) {
+        # Nothing under the ceiling can hold the requested fps. Prefer a COMPRESSED mode even if it is the
+        # smaller one: frame.jpeg needs MJPEG in the stream (docs/cam.md fault 4), so a raw 1920x1080 at 5 fps
+        # is a config that starts, streams, and then has nothing to snapshot. A raw-only camera is not left
+        # with nothing - if there is no compressed mode anywhere, the biggest mode of any kind is used.
+        $comps = @($under | Where-Object { $_.comp -eq 1 })
+        $pool  = if ($comps.Count -gt 0) { $comps } else { $under }
+        $best = $pool | Sort-Object px, maxfps -Descending | Select-Object -First 1
+        Write-Line "resolution auto: no mode at or under $MaxResolution does $Framerate fps - taking $($best.size) ($($best.fmt), up to $($best.maxfps) fps) and lowering -Framerate to $($best.maxfps)"
+        $script:Resolution = $best.size
+        $script:Framerate = [string]$best.maxfps
+        return
+    }
+    # Compressed first, then pixel count, then fps. A 1080p RAW mode is not a better snapshot than a 720p MJPEG
+    # one: it costs several times the bandwidth, needs transcoding before frame.jpeg can serve it, and on a
+    # C920 it only exists at 5 fps to begin with. `comp` is what makes that order a sort instead of a debate.
+    $pick = $fits | Sort-Object comp, px, maxfps -Descending | Select-Object -First 1
+    $script:Resolution = $pick.size
+    $script:Framerate = [string]$Framerate
+    $bigger = @($modes | Where-Object { $_.px -gt $pick.px } | ForEach-Object { "$($_.size) ($($_.fmt), up to $($_.maxfps) fps)" } | Sort-Object -Unique)
+    Write-Line "resolution auto -> $($pick.size) at $Framerate fps ($($pick.fmt))"
+    Write-Line "  ceiling $MaxResolution - raise -MaxResolution to go past it, or pin it with -Resolution <size>"
+    if ($bigger.Count -gt 0) { Write-Line "  bigger modes this camera offers, not used: $($bigger -join ', ')" }
+}
+
+function Test-DeviceMode([string]$ff, [string]$Device, [string]$Resolution, [string]$Framerate) {
+    $uniq = Get-DeviceModes $ff $Device
     if ($uniq.Count -eq 0) {
         Write-Line "mode check: this ffmpeg listed no modes for '$Device' - the requested -Resolution is unverifiable"
         return
@@ -308,6 +403,11 @@ function Write-Config() {
     if ($PixelFormat) {
         throw "-PixelFormat is not a dshow option; ffmpeg rejects it with 'Error setting option pixel_format'. The media type is picked by size+fps - 1280x720@30 on the C920 resolves to vcodec=mjpeg on its own - and '#video=mjpeg' on the source line is what puts MJPEG in the stream for frame.jpeg."
     }
+
+    # "auto" is resolved against the device's real mode list FIRST, and the resolved value then goes through
+    # the same verification an explicit one gets. Two rules for one choice is how a config gets written for a
+    # mode the camera cannot do.
+    if ($Resolution.ToLower() -eq "auto") { Resolve-Resolution $ff $Device }
 
     # Verify the mode BEFORE writing a config for it. A producer that can never start is indistinguishable
     # from a wrong device name from the outside, and that is how the 1280x720@30 entry sat there for four
@@ -578,6 +678,91 @@ function Stop-Host() {
     Clear-LegacyToolsDir
 }
 
+function Get-SourceLine() {
+    # Where the capture size is actually written: the running service's producer URL if it is up, otherwise the
+    # YAML on disk (which is what the NEXT start reads). Reading the running one matters - a service started
+    # from an old config is serving sizes the file no longer says.
+    if (Test-Up) {
+        $s = Get-Json "/api/streams?src=$Stream"
+        if ($s) {
+            foreach ($p in $s.PSObject.Properties) {
+                foreach ($pr in @($p.Value.producers)) {
+                    if ($pr -and $pr.url) { return [string]$pr.url }
+                }
+            }
+        }
+    }
+    if (Test-Path $Config) {
+        $m = [regex]::Match((Get-Content $Config -Raw), "ffmpeg:device\?[^\r\n]*")
+        if ($m.Success) { return $m.Value }
+    }
+    return ""
+}
+
+function Show-CaptureHint([string]$ProdUrl) {
+    # Is this camera capturing everything it can? The source line carries video_size, ffmpeg's mode list
+    # carries what the device offers, and comparing the two turns "the picture looks soft" into a command to
+    # run. A hint only: it never edits a config by itself, and a camera that cannot do better is told out
+    # loud too - "nothing bigger in its mode list" is the answer a guess would have got wrong.
+    $m = [regex]::Match($ProdUrl, "video_size=(\d+x\d+)")
+    $dm = [regex]::Match($ProdUrl, "video=([^&]+)")
+    if (!$m.Success -or !$dm.Success) { return }
+    $cur = $m.Groups[1].Value
+    $dev = [Uri]::UnescapeDataString($dm.Groups[1].Value)
+    $ff = $null
+    try { $ff = Find-Ffmpeg } catch { return }
+    # The SAME ceiling Install respects. Hardcoding 1920x1080 here meant a machine that raised -MaxResolution
+    # was still told "no bigger mode at or under 1920x1080, this is its FullHD end" about a camera that had a
+    # bigger mode - a hint that argues with the setting the user just changed.
+    $capTxt = if ($MaxResolution -match "^\d+x\d+$") { $MaxResolution } else { "1920x1080" }
+    $cap = Get-SizeArea $capTxt
+    $better = @((Get-DeviceModes $ff $dev) | Where-Object { $_.px -gt (Get-SizeArea $cur) -and $_.px -le $cap } | ForEach-Object { "$($_.size) ($($_.fmt), up to $($_.maxfps) fps)" } | Sort-Object -Unique)
+    if ($better.Count -eq 0) {
+        Write-Line "  capture $cur - no bigger mode at or under $capTxt in this camera's list, so this is its ceiling"
+        return
+    }
+    Write-Line "  capture $cur, but the camera also offers: $($better -join ', ')"
+    Write-Line "                    -Cmd Install (default -Resolution auto, ceiling -MaxResolution $capTxt) takes the biggest mode it has; -Resolution 1280x720 pins it back"
+}
+
+function Show-Capture() {
+    # -Cmd Capture: the two questions a snapshot cannot answer - what this camera CAN do, and what this install
+    # IS asking of it. Reads everything, writes nothing, does not touch a running service. Resolve-Resolution is
+    # called here only to print the choice Install would make; it sets script variables and stops there.
+    $ff = Find-Ffmpeg
+    $dev = $Device
+    if ([string]::IsNullOrWhiteSpace($dev)) {
+        $d = Get-DshowDevices $ff
+        $dev = @($d.videos | Where-Object { !(Test-Virtual $_) }) | Select-Object -First 1
+        if (!$dev) { Write-Line "no physical dshow video device to ask - run -Cmd Devices"; return }
+        Write-Line "device auto-detected: `"$dev`"  (-Device `"name`" pins it)"
+    }
+    $modes = @(Get-DeviceModes $ff $dev)
+    if ($modes.Count -eq 0) { Write-Line "this ffmpeg listed no modes for `"$dev`" - it cannot answer the question"; return }
+    Write-Line "modes `"$dev`" offers (size -> format, fps ceiling):"
+    foreach ($g in ($modes | Group-Object size | Sort-Object { Get-SizeArea $_.Name } -Descending)) {
+        $what = (($g.Group | ForEach-Object { "$($_.fmt) up to $($_.maxfps) fps" } | Sort-Object -Unique) -join "; ")
+        Write-Line ("  {0,-11} {1}" -f $g.Name, $what)
+    }
+    $line = Get-SourceLine
+    $m = [regex]::Match($line, "video_size=(\d+x\d+)")
+    if (!$m.Success) {
+        Write-Line "no video_size in the running source line or in $Config - this stream is not an ffmpeg:device source (a screen stream, or no install yet)"
+    } else {
+        $fm = [regex]::Match($line, "framerate=(\d+)")
+        $at = if ($fm.Success) { " at $($fm.Groups[1].Value) fps" } else { "" }
+        $from = if (Test-Up) { "the running service" } else { "the YAML on disk" }
+        Write-Line "this install captures $($m.Groups[1].Value)$at  (read from $from)"
+        Show-CaptureHint $line
+    }
+    Write-Line ""
+    Write-Line "what -Resolution auto (the Install default) would choose for this camera:"
+    # Capture always answers the auto question, whatever this run pinned - that is the whole point of asking it.
+    $script:Resolution = "auto"
+    Resolve-Resolution $ff $dev
+    Write-Line "  nothing was written here - Resolve-Resolution decides, -Cmd Install is what writes"
+}
+
 function Show-Status() {
     $j = Get-Json "/api"
     if (!$j) { Write-Line "cam host DOWN on $Url"; return }
@@ -594,6 +779,7 @@ function Show-Status() {
         # go2rtc answers an ARRAY of stream names, or a map when asked about one stream. Handle both, and
         # never print an empty "stream " line - that is how a broken run looks normal.
         $shown = 0
+        $prodUrl = ""
         if ($s -is [System.Array]) {
             foreach ($n in $s) { if (![string]::IsNullOrWhiteSpace([string]$n)) { Write-Line "  stream $n"; $shown++ } }
         } else {
@@ -604,6 +790,7 @@ function Show-Status() {
                 $prod = ""
                 if ($p.Value.producers) { $prod = ($p.Value.producers | ForEach-Object { $_.url }) -join ", " }
                 Write-Line "  stream $($p.Name)  <- $prod"
+                if ($p.Name -eq $Stream) { $prodUrl = $prod }
                 $shown++
             }
         }
@@ -623,6 +810,7 @@ function Show-Status() {
         Write-Line "  (2) the device name is wrong (run -Cmd Devices), (3) the camera is held by another app,"
         Write-Line "  (4) no MJPEG codec in the stream (try -Install -PixelFormat mjpeg)."
     }
+    Show-CaptureHint $prodUrl
     Show-Auth
 }
 
@@ -693,7 +881,7 @@ function Show-Devices() {
     Write-Line "ceiling differs between them FOR THE SAME SIZE. On the C920 1280x720 is 10 fps raw but 30 fps as"
     Write-Line "vcodec=mjpeg; 1920x1080 is 5 fps raw / 30 fps mjpeg. -Install refuses a size or fps it cannot find."
     Write-Line ""
-    Write-Line "next: -Cmd Install -Device `"<one of the names above>`" -Resolution 1280x720 -Framerate 30   (copy the name; the angle brackets are not part of it)"
+    Write-Line "next: -Cmd Install -Device `"<one of the names above>`"   (default -Resolution auto takes the biggest mode this camera has, up to 1920x1080; -Resolution 1280x720 pins it)"
 }
 
 function Probe-Frame() {
@@ -891,6 +1079,7 @@ switch ($Cmd) {
     "Start"     { Start-Host }
     "Stop"      { Stop-Host }
     "Status"    { Show-Status }
+    "Capture"   { Show-Capture }
     "Devices"   { Show-Devices }
     "Probe"     { Probe-Frame }
     "Doctor"    { Show-Doctor | Out-Null }

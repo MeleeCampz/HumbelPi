@@ -32,11 +32,13 @@ Later wins. Three homes plus the environment:
 
 1. **built-in defaults** — hosts `host.docker.internal` → `127.0.0.1` → `192.168.178.96` (loopback second, so
    the first probe from inside a container already works), `stream=cam`,
-   `w=0 h=0 rotate=0 cache=""`, `watch=false`, `watch_min=3`, `dir=""`.
-2. **`~/.pi/agent/cam.json`** — the whole machine's camera: hosts, device/stream name, rotation, `watch_min`.
+   `w=0 h=0 rotate=0 cache=""`, `watch=false`, `watch_min=3`, `warm=false`, `warm_idle=120`, `dir=""`.
+2. **`~/.pi/agent/cam.json`** — the whole machine's camera: hosts, device/stream name, rotation, `watch_min`,
+   `warm`.
 3. **`<project>/.pi/cam.json`** — what this project decides: `dir` for its own frames, a different stream.
 4. **`CAM_*` env** — every config key, upper-cased: `CAM_STREAM`, `CAM_DIR`, `CAM_W`,
-   `CAM_H`, `CAM_ROTATE`, `CAM_CACHE`, `CAM_WATCH_MIN`, `CAM_WATCH=1`, plus the credentials (`CAM_USER`,
+   `CAM_H`, `CAM_ROTATE`, `CAM_CACHE`, `CAM_WATCH_MIN`, `CAM_WATCH=1`, `CAM_WARM=1`, `CAM_WARM_IDLE=60`, plus
+   the credentials (`CAM_USER`,
    `CAM_PASS`) and `CAM_STATE_DIR` for the whole state home. `CAM_URL` is special: it replaces the host list
    entirely — a forced route must not silently fall back to a host you did not ask about.
 
@@ -65,12 +67,82 @@ that broken config looks valid.
 `cam` tool parameters — `src` (the stream name), `w`, `h`, `rotate`, `cache` (`10s`, `1m` — how stale a frame
 may be), `force` (override the cooldown). `details`: `{ok, skipped, path, bytes, host}`, the same shape whether
 or not it grabbed. `details.path` is the on-disk copy; pi writes the base64 to a temp file too and names it in
-the message body.
+the message body. `details.dims` (with `bytes`) is what **arrived**, read off the JPEG's own SOF marker; `w=`/`h=`
+are what was asked for, which is a different fact (see "Frame size" below).
 
 A skip is not a failure: `SKIPPED: a frame was taken Ns ago (... is still on disk). Not an error.` and the
 cooldown is inside `takeFrame`, not left to judgement, in all paths. `/cam help` prints the cooldown. Every
 grab writes a `latest.jpg` twin for the **default** stream and `latest-<stream>.jpg` for any other, so a
 screenshot cannot overwrite the camera's latest frame (or the other way round).
+
+## Keeping the producer warm (`/cam warm`)
+
+A look costs ~1.3 s and it is not the HTTP that costs it: go2rtc starts the ffmpeg dshow producer when the first
+consumer arrives and **exits it again ~20-25 s after the last one leaves** — device open, negotiated mode, first
+frame. Measured on this host, 2026-11-30, one service, one stream:
+
+| state | grab time |
+|---|---|
+| producer just idle-exited | **1.10 / 1.33 / 1.52 s** |
+| a consumer already open (a browser tab on `/stream.html`, or this feature's holder) | **0.046 / 0.073 / 0.078 s** |
+| producer idle-exited, requested with `cache=10s` | 1.07 s |
+| producer idle-exited, a consumer opened 3 s earlier | 0.05 s |
+| producer open, `api/config` read instead of a frame | 0.028 s |
+
+Two facts decide the design:
+
+1. **`cache=` does not rescue a dead producer.** The cache lives IN the producer; once it has exited there is
+   nothing cached, so a stale-permitting request still pays the cold start.
+2. **go2rtc's own idle-restart timer only runs while at least one consumer is open.** That is what separates
+   "this keeps the camera warm" from "this is a ping that does nothing": with the holder open, `/api/streams`
+   still shows the `#EXTERNAL` producer after 15 s of nothing else asking (`consumers:1`); once the holder
+   closes, the producer drops out on its own again.
+
+So `/cam warm on` holds a **throwaway MJPEG consumer** open for the rest of the pi session — one
+`GET /api/stream.mjpeg?src=<stream>` whose bytes are counted and discarded. Every look re-arms the window, so a
+session that is actually looking keeps the producer up, and `warm_idle` seconds after the **last** look the
+holder closes, go2rtc idles the producer out, and the camera is dark. `/cam warm status` prints the window left,
+how many bytes were thrown away (proof it is consuming rather than parking a socket) and which host it holds.
+`set warm=1` persists it; `set warm=off` closes a holder that is already running — the switch is live, not just
+a value in a file.
+
+What warm is **not**:
+
+- **not a permanent camera.** Default OFF, default window 120 s; `warm_idle=0` is refused, because "warm
+  forever" is a camera that never turns off.
+- **not available to `camshot`/`camprobe`.** Those processes exit the moment they print a path, so a holder
+  opened there would die with them and warm nothing — they call `takeFrame` with `noWarm=true`.
+- **not a background pi process.** `warmStop()` runs on `session_shutdown`. No watchdog on purpose: the one
+  failure this feature is not allowed to have is a holder that leaks and leaves the camera running after he
+  said stop, and a detached babysitter would be a second process nobody can see.
+
+The zero-code version of the same effect is the browser: `http://127.0.0.1:1984/stream.html?src=cam` holds a
+consumer open while the tab is open, and a live producer answers the metadata endpoint in ~30 ms.
+
+## Frame size: FullHD is a host decision
+
+`w=`/`h=` on a grab ask go2rtc to **scale**, and go2rtc only ever scales **down**. A 1280-wide frame therefore
+means one of two things, and the frame alone cannot tell them apart — the source line can:
+
+- source line says `video_size=1280x720` → the host is **capturing** 720p, and asking for 1920 buys nothing;
+- source line says `1920x1080` but the frame is 1280 → something scaled it down.
+
+`/cam list` and `bin/camprobe.mjs` read the source line out of `/api/streams` and print the capture size next to
+the stream name; camprobe compares it with the snapshot that actually arrived. `cam-host.ps1` now decides the
+capture size itself: `-Resolution auto` (the default) runs `<ffmpeg> -f dshow -list_options true -i
+"video=<device>"` and picks the **biggest mode the device supports at `-Framerate`**. A compressed (MJPG) mode
+wins outright over a raw one at ANY size — go2rtc's `#video=mjpeg` needs MJPEG in the stream, and a raw 1080p is
+a stream that starts, runs, and then has nothing to snapshot — and a format name that is not on the compressed
+list counts as raw, because the safe guess is the smaller mode that works. Nothing above `-MaxResolution`
+(default `1920x1080`) is ever picked, the modes it discarded are printed with the reason, and if nothing fits
+the existing YAML is left alone. `-Cmd Capture` answers the same question without changing anything.
+
+A pinned `-Resolution` is honoured in both places: `Install` only calls the chooser for `auto`, and the chooser
+refuses to overwrite a size that was pinned — a function named Resolve-Resolution that clobbers an explicit
+setting whenever a second caller turns up is a trap with a timer on it.
+
+On this camera (Logitech C920) the trade is bytes, not quality: a 1080p MJPEG frame is roughly 2-3× a 720p one,
+and that is what lands in the model's context on every look.
 
 ## Screenshots of the desktop (`screen` tool)
 
@@ -106,7 +178,8 @@ which:
   arrangements may need manual layout configuration.**
 
 `/cam` subcommands: `probe`, `list`, `grab [stream] [w= h= rotate= cache=]`, `latest [n]`,
-`watch on|off|status`, `set k=v`, `help`. The `set` keys are the config keys, and `hosts=` splits on commas.
+`watch on|off|status`, `warm on|off|status`, `set k=v`, `help`. The `set` keys are the config keys, and
+`hosts=` splits on commas.
 
 ## In a pi sandbox
 
@@ -156,13 +229,27 @@ launch (mode 600, key names echoed, never the values). No manual step; verified 
    through the config file. That is why the `screen` stream is generated by `cam-host.ps1` and why an old
    install needs one more `-Cmd Install`. gdigrab is separate from the libavformat gate: a build can be new
    enough and still lack it, so `-Cmd Doctor` checks both.
+8. The producer is not warm: it exits ~20-25 s after the last consumer and a cold grab costs ~1.3 s. Two things
+   looked like fixes and are not — `cache=10s` against a dead producer (the cache is IN the producer; 1.07 s
+   measured), and a keep-alive on `/api/streams` (it never restarts a producer, and it 401s when the API is
+   gated). `/api/stream.mjpeg` is the endpoint that does hold a producer, and it has to be consumed or closed:
+   half-open it 502s the next request. That is what `/cam warm` holds and what `warmStop()` is for.
+9. A capture size is a device fact, not a request: `w=`/`h=` scale DOWN only, so asking for 1920x1080 off a
+   1280x720 source line returns 1280x720 and looks like it worked. `-Cmd Capture` reads `-list_options true`.
+10. `-list_options` prints a size RANGE per line (`min s=320x240 fps=1 max s=1920x1080 fps=30`) and reading only
+    the min side pairs the SMALLEST size with the BIGGEST fps — an invented mode, which `-Resolution auto` then
+    preferred over the real FullHD one. Both ends of the range are parsed now. And the compressed/raw split was a
+    blacklist of ffmpeg *pixel* names (`yuyv422`, `bgr24`, …) while dshow names them `YUY2`/`UYVY`/`MJPG`, so YUY2
+    scored as compressed and auto preferred a raw mode `frame.jpeg` cannot serve. It is a compressed whitelist
+    now and unknown names count as raw. Both found by `tools/test-cam-host.ps1` with no camera in sight.
 
 ## The traps, in the code where they bite
 
 The comments in `extensions/cam.mjs` carry the traps, in the function that would otherwise walk back into them
 (read them before editing anything in this feature): `probeHosts` (the 404 that isn't a dead service), `takeFrame`
 (the cooldown as an answer rather than a refusal), `loadConfig`/`saveConfig` (why derived credentials are never
-persisted), `yamlCreds` (why only the `api:` block counts), and the tool registration (why an image block belongs
+persisted), `yamlCreds` (why only the `api:` block counts), `armWarm`/`warmStop` (why the holder is closed on
+`session_shutdown` and refused at `warm_idle=0`), and the tool registration (why an image block belongs
 to a tool while `appendEntry` belongs to `/cam watch`). The other two things worth knowing before you touch this: `/cam` is a command **he** types, so
 every agent-side path is a tool or a script (`bin/camshot.mjs`); and `promptGuidelines` are appended flat to
 `<rules>`, so every bullet has to name `cam` or it reads as advice about something else.
@@ -175,29 +262,56 @@ a process you are not allowed to query (it looked like "not running" while it wa
 ## Tests
 
 ```bash
-node tools/test-cam.mjs                        # 58 assertions, offline, against a stub that gates like go2rtc
+node tools/test-cam.mjs                        # 87 assertions, offline, against a stub that gates like go2rtc
 npx tsc -p tools/tsconfig.check.json --noEmit  # the package's own typecheck gate (run tools/mklink.bat first on Windows)
 node tools/secret-scan.js                      # clean before any push
 ```
 
+The host half has its own offline gate, because a Linux sandbox has no PowerShell, no dshow and no camera — and
+the resolution decision lives only in `cam-host.ps1`:
+
+```powershell
+pwsh -NoProfile -File tools/test-cam-host.ps1   # 38 assertions, offline: parse gate + a stub ffmpeg
+```
+```bash
+# the same file from a sandbox with no PowerShell installed
+docker run --rm -v <repo>/tools:/t mcr.microsoft.com/powershell:latest pwsh -NoProfile -File /t/test-cam-host.ps1
+```
+
+It cuts the command dispatch before dot-sourcing (so no service starts and nothing is written outside a temp
+directory), answers `-list_devices`/`-list_options` from mode lists written in BOTH shapes ffmpeg is known to
+print, and asserts the decisions: FullHD taken when the camera offers it at the fps, `-MaxResolution` holding the
+ceiling (and moving the `-Cmd Capture` hint with it), MJPG beating raw, `-Framerate` coming down out loud when
+nothing holds 30, a pinned `-Resolution` surviving the chooser, an impossible size throwing with the fps ceiling
+named, and Capture writing no binary, no config and starting no service. It is also the gate that caught the two
+resolution bugs in fault 10.
+
 The test never reads or writes the real state home or a real project config: `CAM_STATE_DIR` points the whole
 home at a throwaway directory for the run. It used to delete the live config it had been testing against.
+
+Live, on the host, the two new claims have their own evidence: `camprobe` prints the capture size read from the
+source line and compares it with the snapshot that actually arrived, and `/cam warm status` prints the bytes the
+holder is throwing away. Measured through the extension itself on 2026-11-30: **1414 ms cold, 68 ms and 104 ms
+warm** on the same service and stream.
 
 ## Host service
 
 ```powershell
-camhost -Cmd Install -Device "HD Pro Webcam C920" -Resolution 1280x720 -Framerate 30   # idempotent; carries the password forward
+camhost -Cmd Install -Device "HD Pro Webcam C920"   # idempotent; -Resolution auto picks the biggest mode the device supports
 camhost -Cmd Start -Background      # detached: Start-Process, no console to die with. Starts at logon by itself (Autostart)
 camhost -Cmd Status                 # both streams + a snapshot test + the LAN 401/200 auth rows
+camhost -Cmd Capture                # what this camera CAN capture, and what this install IS capturing
 camhost -Cmd Stop                   # go2rtc has no Restart: it is Stop, then Start
 camhost -Cmd Devices | Probe | Doctor | Autostart | Autostop
 ```
 
-`-StateDir` moves the state home (default `~/.pi/agent/cam`), `-RepoDir` points at a **legacy** repo's
+`-Resolution auto` (default) | `1280x720` | any `WxH`, with `-Framerate 30` and a `-MaxResolution 1920x1080`
+ceiling; an explicit size is still refused when the device cannot do it at that fps (`install REFUSED:` lists
+what it can). `-StateDir` moves the state home (default `~/.pi/agent/cam`), `-RepoDir` points at a **legacy** repo's
 `.pi\vendor` and moves the binary, config, credentials and frames out of it, preserving what is already there.
-`bin/camhost.ps1` / `bin/camhost.cmd` / `bin/camhost` are the launchers; `-Check` is the offline gate
+`bin/camhost.ps1` / `bin/camhost.cmd` / `bin/camhost` are the launchers; `-Check` is the syntax gate
 (`powershell -NoProfile -Command "iex (Get-Content -Raw -LiteralPath <path>)"` — `iex` because a BOM breaks
-`-File`). The generated password is written by the installer into `~/.pi/agent/cam.json`; `bin/sbx-pi.sh` and
+`-File`) and `tools/test-cam-host.ps1` is the behaviour gate. The generated password is written by the installer into `~/.pi/agent/cam.json`; `bin/sbx-pi.sh` and
 `bin/camhost` carry no secret.
 
 Reference YAML: `docs/go2rtc.example.yaml`.
