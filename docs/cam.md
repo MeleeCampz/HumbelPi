@@ -32,7 +32,7 @@ Later wins. Three homes plus the environment:
 
 1. **built-in defaults** — hosts `host.docker.internal` → `127.0.0.1` → `192.168.178.96` (loopback second, so
    the first probe from inside a container already works), `stream=cam`,
-   `w=0 h=0 rotate=0 cache=""`, `watch=false`, `watch_min=20`, `dir=""`.
+   `w=0 h=0 rotate=0 cache=""`, `watch=false`, `watch_min=3`, `dir=""`.
 2. **`~/.pi/agent/cam.json`** — the whole machine's camera: hosts, device/stream name, rotation, `watch_min`.
 3. **`<project>/.pi/cam.json`** — what this project decides: `dir` for its own frames, a different stream.
 4. **`CAM_*` env** — every config key, upper-cased: `CAM_STREAM`, `CAM_DIR`, `CAM_W`,
@@ -56,9 +56,9 @@ that broken config looks valid.
 
 | | what it is | cooldown |
 |---|---|---|
-| `cam` tool | returns the frame **as an image block** — the agent sees it in the same turn | `watch_min`, default 20 s |
+| `cam` tool | returns the frame **as an image block** — the agent sees it in the same turn | `watch_min`, default 3 s |
 | `screen` tool | one screenshot per Windows monitor (auto-detected), all returned as image blocks | same clock as `cam` — one look budget |
-| `camshot` (bin) | writes the file, prints the path; you then `read` it (`--src=screen` for the desktop) | `watch_min`, default 20 s |
+| `camshot` (bin) | writes the file, prints the path; you then `read` it (`--src=screen` for the desktop) | `watch_min`, default 3 s |
 | `/cam grab [stream]` | **he** asked, so it is never throttled (`/cam grab screen`) | none |
 | `/cam watch on` | one frame per exchange **he** started, fired at `agent_settled` | `watch_min` |
 

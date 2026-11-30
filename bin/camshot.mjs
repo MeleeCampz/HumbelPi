@@ -75,7 +75,7 @@ const got = await takeFrame(
     cache: opt("cache", cfg.cache),
     force: flag("force"),
   },
-  { min: Number(opt("min", cfg.watch_min ?? 20)) },
+  { min: Number(opt("min", cfg.watch_min ?? 3)) },
 );
 
 if (got && got.skipped) {
@@ -97,4 +97,4 @@ if (!got) {
   process.exit(1);
 }
 
-out({ path: got.path, bytes: got.bytes, host: got.host ?? cfg.hosts[0], note: `cooldown set: ${Math.round(Math.max(0, Number(cfg.watch_min ?? 20)) || 0)}s` });
+out({ path: got.path, bytes: got.bytes, host: got.host ?? cfg.hosts[0], note: `cooldown set: ${Math.round(Math.max(0, Number(cfg.watch_min ?? 3)) || 0)}s` });

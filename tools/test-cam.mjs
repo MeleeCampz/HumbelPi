@@ -151,6 +151,7 @@ const joined = (r) => r.lines.join(" | ");
 let r = await run("help");
 ok(r.lines.some((l) => l.includes("grab")), "help renders a report");
 ok(r.lines.some((l) => l.includes("cam(src w h rotate cache force)")), "help names the cam tool", joined(r));
+ok(r.lines.some((l) => l.includes("3s between looks")), "help prints the 3 s look budget", joined(r));
 
 r = await run("probe");
 ok(r.lines.some((l) => l.includes("up via")), "probe finds the route", joined(r));
@@ -233,7 +234,7 @@ await fire("input", { source: "interactive", text: "still there?" }, watchCtx);
 await fire("agent_settled", {}, watchCtx);
 ok(!sent.length, "watch off means no frames at all", JSON.stringify(sent));
 rmSync(watchRepo, { recursive: true, force: true });
-await run("set watch_min=20");
+await run("set watch_min=3");
 
 // Dead service: error, not silence.
 process.env.CAM_URL = "http://127.0.0.1:1";
@@ -400,8 +401,8 @@ process.env.CAM_URL = `http://127.0.0.1:${port}`;
 
 // --- the screen tool -----------------------------------------------------------------------
 // Same machinery, different stream. What has to be true: it is registered, its guidelines name it (they are
-// appended flat to <rules>), it shares the ONE look budget with cam, and a screenshot writes its own
-// latest-screen.jpg twin instead of clobbering the camera's latest.jpg.
+// appended flat to <rules>), it shares the ONE look budget with cam, and each monitor writes its own
+// latest-screen-<n>.jpg twin instead of clobbering the camera's latest.jpg.
 ok(tools.has("screen"), "the screen tool is registered", [...tools.keys()].join(","));
 const screenTool = tools.get("screen");
 ok(screenTool && screenTool.promptGuidelines && screenTool.promptGuidelines.every((g) => /\bscreen\b/.test(g)), "every promptGuidelines bullet names screen", JSON.stringify(screenTool?.promptGuidelines ?? []));
@@ -412,12 +413,14 @@ ok(scrSkip.content[0].text.startsWith("SKIPPED"), "cam and screen share one look
 const scr = await screenTool.execute("scr-2", { force: true }, undefined, undefined, toolCtx);
 const scrImg = (scr.content ?? []).find((c) => c.type === "image");
 ok(!!scrImg && scrImg.mimeType === "image/jpeg", "the screen tool returns an image block", JSON.stringify((scr.content ?? []).map((c) => c.type)));
-ok(scr.details.path.includes("screen_"), "the screenshot is named screen_<ts>.jpg", scr.details.path);
+ok(scr.details.monitors >= 1, "details reports how many monitors came back", JSON.stringify(scr.details));
 const toolFrames = readdirSync(join(toolRepo, "downloads", "CAM"));
-ok(toolFrames.includes("latest-screen.jpg"), "a latest-screen.jpg twin was written", toolFrames.join(","));
+ok(toolFrames.some((f) => /^screen-\d+_\d{8}_\d{6}\.jpg$/.test(f)), "each monitor snapshot is named screen-<n>_<ts>.jpg", toolFrames.join(","));
+ok(toolFrames.some((f) => f.startsWith("latest-screen-")), "each monitor gets its own latest-screen-<n>.jpg twin", toolFrames.join(","));
 const latestLen = readFileSync(join(toolRepo, "downloads", "CAM", "latest.jpg")).length;
 ok(latestLen === onDisk.length, "the screenshot did not overwrite the camera's latest.jpg", `${latestLen} vs ${onDisk.length}`);
-ok(scr.details.bytes > onDisk.length, "the screen bytes are the screen stream's bytes, not the camera's", `${scr.details.bytes} vs ${onDisk.length}`);
+const screenLen = readFileSync(join(toolRepo, "downloads", "CAM", "latest-screen-1.jpg")).length;
+ok(screenLen > onDisk.length, "the screen bytes are the screen stream's bytes, not the camera's", `${screenLen} vs ${onDisk.length}`);
 
 // A stream name is config, not a program: it reaches the filesystem, so it must not be able to climb out of the
 // frames dir. "a/../../b" becomes one harmless filename (dots stay, separators do not).
@@ -427,6 +430,12 @@ ok(
   "a hostile stream name still lands inside the frames dir",
   weird.details.path,
 );
+
+// The budget itself: 3 s, not 20 s. A second look inside one exchange has to be possible when the first frame
+// was not enough; a grab on every tool round still is not.
+await new Promise((r) => setTimeout(r, 3200));
+const later = await tool.execute("call-6", {}, undefined, undefined, toolCtx);
+ok(later.details.ok === true && later.details.skipped === false, "a second look is allowed once 3 s have passed", JSON.stringify(later.details));
 
 function existsInStateHome(p) {
   return norm(p).includes(norm(join(STATE, "cam", "frames")));

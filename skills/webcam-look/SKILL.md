@@ -29,7 +29,7 @@ absolute path: `node <this package>/bin/camshot.mjs`. `/cam` itself is a slash c
 
 ```bash
 camshot --json                 # {"path":...,"bytes":N,"host":...}
-camshot --min=60               # require 60s since the last frame (default: watch_min, 20s)
+camshot --min=60               # require 60s since the last frame (default: watch_min, 3s)
 camshot --force                # override the cooldown
 camshot --w=1280 --h=720 --rotate=0 --cache=10s --src=cam
 camprobe                       # full diagnostic: routes, streams, producers, snapshot
@@ -42,10 +42,10 @@ desktop through the same path.
 
 ## Hard rules
 
-1. **One frame per thing worth looking at.** The 20 s cooldown exists for exactly this reason: an agent that can
+1. **One frame per thing worth looking at.** The 3 s cooldown exists for exactly this reason: an agent that can
    look will look constantly, and this session has already been eaten once by a self-feeding grab loop
-   (`docs/cam.md`, faults 5). Do not work around it with `--force` unless something actually changed in the last
-   twenty seconds.
+   (`docs/cam.md`, faults 5). Do not work around it with `--force` unless something on his side actually changed
+   since the frame you were skipped for.
 2. **Describe only what is in the frame.** Posture, what is covering him, where his hand is, what is bare, what
    is on the shelf behind him. If it is not visible, do not assert it — say you cannot see it. A frame that shows
    a duvet to his chest does not license a claim about what is under the duvet.

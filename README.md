@@ -535,7 +535,7 @@ written as comments in `extensions/cam.mjs`, in the function that would otherwis
   reachable from bash.
 - **`/cam probe|list|grab|latest|watch|set|help`** — your switch. `/cam grab` is you asking, so it is not
   throttled. `/cam watch on` takes **one frame per exchange you started** — armed by your typed message, fired
-  when the agent settles, rate-limited by `watch_min` (default 20 s). It is deliberately not a stream: a grab
+  when the agent settles, rate-limited by `watch_min` (default 3 s). It is deliberately not a stream: a grab
   loop armed on `message_end` re-armed itself and ate a whole session on 2026-11-28.
 - Config order: built-in defaults → `~/.pi/agent/cam.json` (the machine's camera) → `<project>/.pi/cam.json`
   (this project's) → `CAM_*` env. Credentials have their own order ending in the service's own YAML

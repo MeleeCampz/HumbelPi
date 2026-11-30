@@ -74,7 +74,11 @@ const DEFAULTS = {
   rotate: 0,
   cache: "",
   watch: false,
-  watch_min: 20,
+  // The look budget for every agent-facing path (the cam tool, the screen tool, watch mode, camshot). 3 s is
+  // short enough that a second look inside one exchange is possible when the first answer was not enough,
+  // and still long enough to stop the loop a cooldown exists for: an agent that grabs on every round.
+  // The screen producer is a ~1 fps snapshot feed, so 3 s also lands just outside one frame interval.
+  watch_min: 3,
   user: "",
   pass: "",
 };
@@ -442,7 +446,7 @@ function recentSnaps(ctx, cfg, n) {
 async function takeFrame(ctx, cfg, params = {}, policy = {}) {
   const dir = snapDir(ctx, cfg);
   const lock = join(dir, ".snap.lock");
-  const minMs = Math.max(0, Number(policy.min ?? cfg.watch_min ?? 20) || 0) * 1000;
+  const minMs = Math.max(0, Number(policy.min ?? cfg.watch_min ?? 3) || 0) * 1000;
   const lastMs = existsSync(lock) ? Number(readFileSync(lock, "utf8").trim()) || 0 : 0;
   const since = Date.now() - lastMs;
   if (lastMs && since < minMs && !params.force && !policy.force) {
@@ -511,7 +515,7 @@ export default function (pi) {
           `config (project)      ${configFile(ctx)}`,
           `config (machine)      ${globalConfigFile()}`,   // <  project <  CAM_* env; see docs/cam.md
           `state home            ${stateHome()} (frames, go2rtc.yaml) - CAM_STATE_DIR moves it`,
-          `cooldown              ${Math.round(Math.max(0, Number(cfg.watch_min ?? 20)) || 0)}s between looks for the tool, watch and the CLI (/cam grab is he asking, so it is not throttled)`,
+          `cooldown              ${Math.round(Math.max(0, Number(cfg.watch_min ?? 3)) || 0)}s between looks for the tool, watch and the CLI (/cam grab is he asking, so it is not throttled)`,
           `credentials           ${cfg.user ? `user '${cfg.user}' from ${cfg.credsSource}` : "none - the service is not gated, or the YAML has no api.username"}`,
           `service               go2rtc on the Windows host, port 1984 (tools/cam-host.ps1 in this package)`,
         ]);
@@ -580,7 +584,7 @@ export default function (pi) {
         if (mode === "on") cfg.watch = true;
         else if (mode === "off") cfg.watch = false;
         if (mode !== "status") saveConfig(ctx, cfg);
-        return ctx.ui.notify(`cam watch: ${cfg.watch ? `ON - one frame per exchange you started, at most one per ${Math.round(Math.max(0, Number(cfg.watch_min ?? 20)) || 0)}s` : "OFF"}`, "info");
+        return ctx.ui.notify(`cam watch: ${cfg.watch ? `ON - one frame per exchange you started, at most one per ${Math.round(Math.max(0, Number(cfg.watch_min ?? 3)) || 0)}s` : "OFF"}`, "info");
       }
 
       if (head === "set") {
